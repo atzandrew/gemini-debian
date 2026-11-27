@@ -15,3 +15,9 @@ swayidle
 # alsa-utils for amixer/aplay in sound reports.
 alsa-ucm-conf
 alsa-utils
+# Video (astro-linux618 docs/video-chromebook.md): GStreamer stateless V4L2
+# decoders (v4l2slh264dec/vp8dec/vp9dec, gst-plugins-bad), software
+# fallback (gst-libav), gst-launch/gst-inspect for checks.
+gstreamer1.0-plugins-bad
+gstreamer1.0-libav
+gstreamer1.0-tools

@@ -5,3 +5,10 @@ console-setup
 xkb-data
 # Internal Bluetooth (astro-bt: hci_stp; bluetoothd, bluetoothctl, btmgmt)
 bluez
+# Hardware video decode (astro-linux618 docs/video-stock.md,
+# docs/video-chromebook.md): mtk-vcodec-dec drives the decoder through the
+# SCP with linux-firmware mediatek/mt8192/scp.img (firmware-mediatek);
+# needs the patched tee_a (DEVAPC, tools/tee-devapc) and boot-i1 or later.
+firmware-mediatek
+# v4l2-ctl for decoder checks
+v4l-utils
