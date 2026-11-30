@@ -23,6 +23,15 @@ if lsmod | grep -q '^mediatek_drm' && [ -e /sys/bus/platform/drivers/mediatek-dr
 	log "mediatek-drm bound but no panel enable after 15 s; leaving the panel to the driver"
 	exit 1
 fi
+# Display IOMMU (astro-linux618 DI1): with `iommus` on OVL/RDMA the larbs
+# may already translate the display's reads, and astro-console writes
+# physical addresses into OVL0_2L. The LK path is not safe then.
+for n in /proc/device-tree/soc/ovl@14005000 /proc/device-tree/soc/ovl@14006000 /proc/device-tree/soc/rdma@14007000; do
+	if [ -e "$n/iommus" ]; then
+		log "mediatek-drm not up after 15 s; display is behind the M4U ($n), no LK-path fallback"
+		exit 1
+	fi
+done
 log "mediatek-drm not up after 15 s: falling back to astro-console (LK path)"
 systemctl start astro-console.service
 exit 1
