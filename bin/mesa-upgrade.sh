@@ -15,6 +15,7 @@ for deb in "$D"/*.deb; do
     fi
 done
 if [ ${#debs[@]} -eq 0 ]; then echo "mesa-upgrade: nothing to replace"; exit 0; fi
-apt-get install -y --no-install-recommends --allow-downgrades "${debs[@]}"
+# --allow-change-held-packages: a previous mesa-upgrade.sh run held them
+apt-get install -y --no-install-recommends --allow-downgrades --allow-change-held-packages "${debs[@]}"
 apt-mark hold "${pkgs[@]}" >/dev/null
 echo "mesa-upgrade: ${pkgs[*]} -> $(dpkg-deb -f "${debs[0]}" Version) (held)"

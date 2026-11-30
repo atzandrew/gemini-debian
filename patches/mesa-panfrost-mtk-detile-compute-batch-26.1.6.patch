@@ -1,0 +1,64 @@
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 2028b42..a2387c7 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -3945,9 +3945,21 @@ panfrost_mtk_detile_compute(struct panfrost_context *ctx, struct pipe_blit_info
+    image[3].u.tex.first_layer = 0;
+    image[3].u.tex.last_layer = uv_dst ? (unsigned)(uv_dst->array_size - 1) : 0;
+ 
+-   panfrost_flush_all_batches(ctx, "mtk_detile pre-barrier");
+-
+-   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
++   /* The sources are imported decoder frames: only their writer (if any)
++    * has to land first. Run the untile in its own compute-only batch, so
++    * the render pass of the current FBO is not split twice per untiled
++    * frame (once here, once when the caller flushes the shadow's writer):
++    * each split costs a pass restart and a tile reload. The shadow's
++    * writer is then this batch alone, and a context's batches execute in
++    * submission order, so the FBO batch sees the untiled data. */
++   if (y_src)
++      panfrost_flush_writer(ctx, pan_resource(y_src), "mtk_detile source");
++   if (uv_src && uv_src != y_src)
++      panfrost_flush_writer(ctx, pan_resource(uv_src), "mtk_detile source");
++
++   struct panfrost_batch *batch = panfrost_get_compute_only_batch(ctx);
++   if (!batch)
++      batch = panfrost_get_batch_for_fbo(ctx);
+    pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 4, 0, image);
+ 
+    /* launch the compute shader */
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+index 80fb5c2..a4e9e12 100644
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -182,6 +182,16 @@ panfrost_get_batch(struct panfrost_context *ctx,
+    return batch;
+ }
+ 
++/* A batch with no framebuffer, for compute work that must not split the
++ * render pass of the current FBO batch (the FBO batch is left untouched). */
++struct panfrost_batch *
++panfrost_get_compute_only_batch(struct panfrost_context *ctx)
++{
++   const struct pipe_framebuffer_state empty = {0};
++
++   return panfrost_get_batch(ctx, &empty);
++}
++
+ /* Get the job corresponding to the FBO we're currently rendering into */
+ 
+ struct panfrost_batch *
+diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
+index e591af0..9560e72 100644
+--- a/src/gallium/drivers/panfrost/pan_job.h
++++ b/src/gallium/drivers/panfrost/pan_job.h
+@@ -179,6 +179,9 @@ struct panfrost_batch {
+ 
+ struct panfrost_batch *panfrost_get_batch_for_fbo(struct panfrost_context *ctx);
+ 
++struct panfrost_batch *
++panfrost_get_compute_only_batch(struct panfrost_context *ctx);
++
+ struct panfrost_batch *
+ panfrost_get_fresh_batch_for_fbo(struct panfrost_context *ctx,
+                                  const char *reason);

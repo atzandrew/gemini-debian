@@ -1,0 +1,30 @@
+From: Astro Slide port <noreply@localhost>
+Subject: panfrost: report single-plane MTK-tiled imports as not external-only
+
+KWin 6.3 imports NV12 as R8 + GR88 planes and samples them with sampler2D;
+with the planes marked external-only it created EXTERNAL_OES textures and
+read zeros (dark green video). The MTK detile runs on sampler-view creation
+for any target, so only YUV images need to be external.
+---
+diff --git a/src/gallium/drivers/panfrost/pan_screen.c b/src/gallium/drivers/panfrost/pan_screen.c
+index 86d28d2..992bfaa 100644
+--- a/src/gallium/drivers/panfrost/pan_screen.c
++++ b/src/gallium/drivers/panfrost/pan_screen.c
+@@ -466,8 +466,16 @@ panfrost_walk_dmabuf_modifiers(struct pipe_screen *screen,
+       if (max > (int)count) {
+          modifiers[count] = emulated_mods[i];
+ 
++         /* Imports with an emulated modifier are converted (MTK: detiled) to
++          * a linear shadow when a sampler view is created, for any texture
++          * target, so a single-plane format samples fine as GL_TEXTURE_2D.
++          * Only YUV images need the external target (YUV lowering). Marking
++          * everything external-only made compositors that split NV12 into
++          * R8 + GR88 planes and sample them with sampler2D (KWin) bind the
++          * planes to GL_TEXTURE_EXTERNAL_OES and read zeros: a green picture.
++          */
+          if (external_only)
+-            external_only[count] = true;
++            external_only[count] = is_yuv;
+       }
+       count++;
+    }
