@@ -1,0 +1,393 @@
+panfrost: MTK 16L32S untile copies one 16-byte tile row per invocation
+
+The untile shader copied 4 bytes per invocation through image
+load/store (RGBA8_UINT views, 4x16 workgroups): ~520k invocations and
+1M image accesses for a 1080p luma plane. MTK tiles are 16 bytes wide,
+so every tile row is contiguous in the tiled source and in the linear
+destination: copy it with one 128-bit global load and store, one
+invocation per row (16x8 workgroups, 16 consecutive lines of a tile per
+row of the workgroup). Chroma rides on even luma lines, or runs on its
+own lines for a single-plane R8G8 import. BOs are tracked with
+panfrost_batch_read/write_rsrc since no image views are bound.
+
+Astro Slide (Mali-G57, Firefox 1080p60 VP9): Firefox's untile cost
+5.6 ms of compute per frame (two single-plane untiles).
+
+--- a/src/gallium/drivers/panfrost/pan_mod_conv_cso.h
++++ b/src/gallium/drivers/panfrost/pan_mod_conv_cso.h
+@@ -64,11 +64,19 @@
+    uint32_t padding[3]; // FIXME
+ } PACKED;
+ 
++/* MTK 16L32S untile: one invocation copies one 16-byte tile row (global
++ * id x = line, y = 16-byte column). */
+ struct panfrost_mtk_detile_info {
++   uint64_t src_y;
++   uint64_t src_uv;
++   uint64_t dst_y;
++   uint64_t dst_uv;
+    uint32_t src_y_row_stride_tl;
+    uint32_t src_uv_row_stride_tl;
+-   uint32_t width;
+-   uint32_t height;
++   uint32_t dst_y_row_stride_B;
++   uint32_t dst_uv_row_stride_B;
++   uint32_t lines;
++   uint32_t cols;
+ } PACKED;
+ 
+ void panfrost_afbc_context_init(struct panfrost_context *ctx);
+--- a/src/gallium/drivers/panfrost/pan_mod_conv_cso.c
++++ b/src/gallium/drivers/panfrost/pan_mod_conv_cso.c
+@@ -245,21 +245,17 @@
+ #define panfrost_mtk_detile_get_info_field(b, field)                            \
+    panfrost_mtk_get_info_field(detile, b, field)
+ 
++/* Copy one 16-byte row of an MTK tile: tile rows are 16 bytes wide, so a
++ * row is contiguous in the tiled source and in the linear destination. */
+ static void
+-copy_y_uv_texel(nir_builder *b, unsigned src_img, nir_def *src_coords,
+-                unsigned dst_img, nir_def *dst_coords)
++copy_mtk_tile_row(nir_builder *b, nir_def *src, nir_def *src_off,
++                  nir_def *dst, nir_def *dst_off)
+ {
+-   nir_def *sample = nir_imm_int(b, 0);
+-   nir_def *lod = nir_imm_int(b, 0);
+-
+-   nir_def *val = nir_image_load(
+-      b, 4, 32, nir_imm_int(b, src_img), src_coords, sample, lod,
+-      .access = ACCESS_NON_WRITEABLE, .image_dim = GLSL_SAMPLER_DIM_2D,
+-      .image_array = false, .dest_type = nir_type_uint32);
+-   nir_image_store(b, nir_imm_int(b, dst_img), dst_coords, sample, val, lod,
+-                   .access = ACCESS_NON_READABLE,
+-                   .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
+-                   .src_type = nir_type_uint32);
++   nir_def *val = nir_load_global(b, 4, 32,
++                                  nir_iadd(b, src, nir_u2u64(b, src_off)),
++                                  .align_mul = 16);
++   nir_store_global(b, val, nir_iadd(b, dst, nir_u2u64(b, dst_off)),
++                    .align_mul = 16);
+ }
+ 
+ static nir_shader *
+@@ -272,96 +268,88 @@
+       pan_get_nir_shader_compiler_options(device->arch, false);
+    nir_builder b = nir_builder_init_simple_shader(
+       MESA_SHADER_COMPUTE, compiler_options, "panfrost_mtk_detile");
+-   b.shader->info.workgroup_size[0] = 4;
+-   b.shader->info.workgroup_size[1] = 16;
++   /* x: 16 consecutive lines of one tile (16 contiguous source rows),
++    * y: 8 tile columns. */
++   b.shader->info.workgroup_size[0] = 16;
++   b.shader->info.workgroup_size[1] = 8;
+    b.shader->info.workgroup_size[2] = 1;
+-   nir_def *intra_tile_coords = nir_trim_vector(&b, nir_load_local_invocation_id(&b), 2);
+-   nir_def *wg_id = nir_trim_vector(&b, nir_load_workgroup_id(&b), 2);
+-   nir_def *uv_linear_coords = nir_pad_vector_imm_int(
+-      &b,
+-      nir_iadd(&b, nir_imul(&b, wg_id, nir_imm_ivec2(&b, 4, 16)),
+-               intra_tile_coords),
+-      0, 4);
+-   nir_def *y_linear_coords =
+-      nir_ishl(&b, uv_linear_coords, nir_imm_ivec4(&b, 0, 1, 0, 0));
+-   nir_def *src_y_row_stride_tl =
+-      panfrost_mtk_detile_get_info_field(&b, src_y_row_stride_tl);
+-   nir_def *src_uv_row_stride_tl =
+-      panfrost_mtk_detile_get_info_field(&b, src_uv_row_stride_tl);
+-   nir_def *dst_extent =
+-      nir_vec2(&b, panfrost_mtk_detile_get_info_field(&b, width),
+-               panfrost_mtk_detile_get_info_field(&b, height));
+-   nir_def *uv_tiled_coords = nir_vec4(
+-      &b,
+-      nir_iadd(&b, nir_imul_imm(&b, nir_channel(&b, intra_tile_coords, 1), 4),
+-               nir_channel(&b, intra_tile_coords, 0)),
+-      nir_iadd(&b, nir_imul(&b, nir_channel(&b, wg_id, 1), src_uv_row_stride_tl),
+-               nir_channel(&b, wg_id, 0)),
+-      nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+-   nir_def *y_tiled_coords = nir_vec4(
+-      &b,
+-      nir_iadd(&b, nir_imul_imm(&b, nir_channel(&b, intra_tile_coords, 1), 8),
+-               nir_channel(&b, intra_tile_coords, 0)),
+-      nir_iadd(&b, nir_imul(&b, nir_channel(&b, wg_id, 1), src_y_row_stride_tl),
+-               nir_channel(&b, wg_id, 0)),
+-      nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+-
+-   const struct glsl_type *image_type =
+-      glsl_image_type(GLSL_SAMPLER_DIM_2D, /*is_array*/ false, GLSL_TYPE_UINT);
+ 
+    panfrost_mtk_add_info_ubo(detile, b);
+ 
+-   nir_variable *y_tiled =
+-      nir_variable_create(b.shader, nir_var_image, image_type, "y_tiled");
+-   y_tiled->data.binding = 0;
+-   y_tiled->data.image.format = PIPE_FORMAT_R8G8B8A8_UINT;
+-   BITSET_SET(b.shader->info.images_used, 0);
+-   nir_variable *uv_tiled =
+-      nir_variable_create(b.shader, nir_var_image, image_type, "uv_tiled");
+-   uv_tiled->data.binding = 1;
+-   uv_tiled->data.image.format = PIPE_FORMAT_R8G8B8A8_UINT;
+-   BITSET_SET(b.shader->info.images_used, 1);
+-
+-   nir_variable *y_linear =
+-      nir_variable_create(b.shader, nir_var_image, image_type, "y_linear");
+-   y_linear->data.binding = 2;
+-   y_linear->data.image.format = PIPE_FORMAT_R8G8B8A8_UINT;
+-   BITSET_SET(b.shader->info.images_used, 2);
+-
+-   nir_variable *uv_linear =
+-      nir_variable_create(b.shader, nir_var_image, image_type, "uv_linear");
+-   uv_linear->data.binding = 3;
+-   uv_linear->data.image.format = PIPE_FORMAT_R8G8B8A8_UINT;
+-   BITSET_SET(b.shader->info.images_used, 3);
++   nir_def *gid = nir_load_global_invocation_id(&b, 32);
++   nir_def *line = nir_channel(&b, gid, 0);
++   nir_def *col = nir_channel(&b, gid, 1);
++   nir_def *lines = panfrost_mtk_detile_get_info_field(&b, lines);
++   nir_def *cols = panfrost_mtk_detile_get_info_field(&b, cols);
++   nir_def *col_B = nir_ishl_imm(&b, col, 4);
+ 
+-   nir_def *in_bounds = nir_ball(&b, nir_ilt(&b, y_linear_coords, dst_extent));
++   nir_def *in_bounds =
++      nir_iand(&b, nir_ult(&b, line, lines), nir_ult(&b, col, cols));
+    nir_push_if(&b, in_bounds);
+    {
+-      if (key->mtk_tiled.has_y)
+-         copy_y_uv_texel(&b, 0, y_tiled_coords, 2, y_linear_coords);
++      nir_def *src_uv = panfrost_mtk_detile_get_info_field(&b, src_uv);
++      nir_def *dst_uv = panfrost_mtk_detile_get_info_field(&b, dst_uv);
++      nir_def *uv_stride_tl =
++         panfrost_mtk_detile_get_info_field(&b, src_uv_row_stride_tl);
++      nir_def *dst_uv_stride =
++         panfrost_mtk_detile_get_info_field(&b, dst_uv_row_stride_B);
++      /* UV line in its 8x16 (16 bytes x 16 lines) tile grid */
++      nir_def *uv_line = NULL, *uv_tile_row = NULL, *uv_in_tile = NULL;
++
++      if (key->mtk_tiled.has_y) {
++         /* Y: 16x32 tiles of 512 bytes */
++         nir_def *tile_row = nir_ushr_imm(&b, line, 5);
++         nir_def *in_tile = nir_iand_imm(&b, line, 31);
++         nir_def *stride_tl =
++            panfrost_mtk_detile_get_info_field(&b, src_y_row_stride_tl);
++         nir_def *src_off = nir_iadd(
++            &b,
++            nir_ishl_imm(&b, nir_iadd(&b, nir_imul(&b, tile_row, stride_tl), col),
++                         9),
++            nir_ishl_imm(&b, in_tile, 4));
++         nir_def *dst_off = nir_iadd(
++            &b,
++            nir_imul(&b, line,
++                     panfrost_mtk_detile_get_info_field(&b, dst_y_row_stride_B)),
++            col_B);
++         copy_mtk_tile_row(&b, panfrost_mtk_detile_get_info_field(&b, src_y),
++                           src_off,
++                           panfrost_mtk_detile_get_info_field(&b, dst_y),
++                           dst_off);
++
++         if (key->mtk_tiled.has_uv) {
++            /* chroma is vertically subsampled: even luma lines carry it */
++            nir_push_if(&b, nir_ieq(&b, nir_iand_imm(&b, line, 1), nir_imm_int(&b, 0)));
++            uv_line = nir_ushr_imm(&b, line, 1);
++            uv_tile_row = tile_row;
++            uv_in_tile = nir_ushr_imm(&b, in_tile, 1);
++         }
++      } else {
++         uv_line = line;
++         uv_tile_row = nir_ushr_imm(&b, line, 4);
++         uv_in_tile = nir_iand_imm(&b, line, 15);
++      }
+ 
+       if (key->mtk_tiled.has_uv) {
++         nir_def *dst_off =
++            nir_iadd(&b, nir_imul(&b, uv_line, dst_uv_stride), col_B);
+          if (!tint_yuv) {
+-            copy_y_uv_texel(&b, 1, uv_tiled_coords, 3, uv_linear_coords);
++            nir_def *src_off = nir_iadd(
++               &b,
++               nir_ishl_imm(
++                  &b, nir_iadd(&b, nir_imul(&b, uv_tile_row, uv_stride_tl), col),
++                  8),
++               nir_ishl_imm(&b, uv_in_tile, 4));
++            copy_mtk_tile_row(&b, src_uv, src_off, dst_uv, dst_off);
+          } else {
+             /* use just blue for chroma */
+-            nir_def *val = nir_imm_ivec4(&b, 0xc0, 0x80, 0xc0, 0x80);
+-            nir_def *sample = nir_imm_int(&b, 0);
+-            nir_def *lod = nir_imm_int(&b, 0);
+-
+-            nir_image_store(&b, nir_imm_int(&b, 3), uv_linear_coords, sample,
+-                            val, lod, .access = ACCESS_NON_READABLE,
+-                            .image_dim = GLSL_SAMPLER_DIM_2D,
+-                            .image_array = false, .src_type = nir_type_uint32);
++            nir_store_global(&b, nir_imm_ivec4(&b, 0x80c080c0, 0x80c080c0,
++                                               0x80c080c0, 0x80c080c0),
++                             nir_iadd(&b, dst_uv, nir_u2u64(&b, dst_off)),
++                             .align_mul = 16);
+          }
+-      }
+-
+-      /* Next line of Y components, UV is vertically subsampled. */
+-      if (key->mtk_tiled.has_y) {
+-         y_linear_coords =
+-            nir_iadd(&b, y_linear_coords, nir_imm_ivec2(&b, 0, 1));
+-         y_tiled_coords = nir_iadd(&b, y_tiled_coords, nir_imm_ivec2(&b, 4, 0));
+-         copy_y_uv_texel(&b, 0, y_tiled_coords, 2, y_linear_coords);
++         if (key->mtk_tiled.has_y)
++            nir_pop_if(&b, NULL);
+       }
+    }
+    nir_pop_if(&b, NULL);
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -3864,9 +3864,6 @@
+    unsigned width = info->src.box.width;
+    unsigned height = info->src.box.height;
+ 
+-   /* 4 images: y_src, uv_src, y_dst, uv_dst */
+-   struct pipe_image_view image[4] = { 0 };
+-
+    if (!uv_src) {
+       /* single plane conversion; this must be R8 or R8G8 */
+       assert(!uv_dst);
+@@ -3881,70 +3878,40 @@
+       }
+    }
+ 
+-   /* We're not supposed to create views with a format whose size doesn't match
+-    * the image format. */
+-   struct panfrost_resource y_src_save;
+-   struct panfrost_resource uv_src_save;
+-   struct panfrost_resource y_dst_save;
+-   struct panfrost_resource uv_dst_save;
+-
+-   panfrost_resource_change_format(pan_resource(y_src),
+-                                   PIPE_FORMAT_R8G8B8A8_UINT, &y_src_save);
+-   panfrost_resource_change_format(pan_resource(uv_src),
+-                                   PIPE_FORMAT_R8G8B8A8_UINT, &uv_src_save);
+-   panfrost_resource_change_format(pan_resource(y_dst),
+-                                   PIPE_FORMAT_R8G8B8A8_UINT, &y_dst_save);
+-   panfrost_resource_change_format(pan_resource(uv_dst),
+-                                   PIPE_FORMAT_R8G8B8A8_UINT, &uv_dst_save);
+-
++   /* One invocation per 16-byte tile row: luma lines when there is a luma
++    * plane (even ones also copy the chroma line), chroma lines otherwise.
++    * A 16-byte row is 16 luma pixels or 8 chroma pairs. */
+    struct panfrost_mtk_detile_info consts = {
+-      .height = height,
+-      /* The copy width is expressed for an R8_UNORM resource, but we
+-       * changed the format into RGBA8_UINT, so we need to adjust the width if
+-       * we want the shader-side bound check to do its job. */
+-      .width = width / 4,
++      .lines = y_src ? height : height / 2,
++      .cols = DIV_ROUND_UP(width, 16),
+    };
+ 
+    if (y_src) {
++      struct panfrost_resource *src = pan_resource(y_src);
++      struct panfrost_resource *dst = pan_resource(y_dst);
++      struct pan_image_slice_layout *dslice =
++         &dst->plane.layout.slices[info->dst.level];
++
++      consts.src_y = src->plane.base + src->plane.layout.slices[0].offset_B;
++      consts.dst_y = dst->plane.base + dslice->offset_B;
++      consts.dst_y_row_stride_B = dslice->tiled_or_linear.row_stride_B;
+       consts.src_y_row_stride_tl =
+-         pan_resource(y_src)->image.props.extent_px.height /
+-         DIV_ROUND_UP(y_src->height0, 32);
++         src->image.props.extent_px.height / DIV_ROUND_UP(y_src->height0, 32);
+    }
+ 
+    if (uv_src) {
++      struct panfrost_resource *src = pan_resource(uv_src);
++      struct panfrost_resource *dst = pan_resource(uv_dst);
++      struct pan_image_slice_layout *dslice =
++         &dst->plane.layout.slices[info->dst.level];
++
++      consts.src_uv = src->plane.base + src->plane.layout.slices[0].offset_B;
++      consts.dst_uv = dst->plane.base + dslice->offset_B;
++      consts.dst_uv_row_stride_B = dslice->tiled_or_linear.row_stride_B;
+       consts.src_uv_row_stride_tl =
+-         pan_resource(uv_src)->image.props.extent_px.height /
+-         DIV_ROUND_UP(uv_src->height0, 16);
++         src->image.props.extent_px.height / DIV_ROUND_UP(uv_src->height0, 16);
+    }
+ 
+-   image[0].resource = y_src;
+-   image[0].format = PIPE_FORMAT_R8G8B8A8_UINT;
+-   image[0].shader_access = image[0].access = PIPE_IMAGE_ACCESS_READ;
+-   image[0].u.tex.level = info->src.level;
+-   image[0].u.tex.first_layer = 0;
+-   image[0].u.tex.last_layer = y_src ? (unsigned)(y_src->array_size - 1) : 0;
+-
+-   image[1].resource = uv_src;
+-   image[1].format = PIPE_FORMAT_R8G8B8A8_UINT;
+-   image[1].shader_access = image[1].access = PIPE_IMAGE_ACCESS_READ;
+-   image[1].u.tex.level = info->src.level;
+-   image[1].u.tex.first_layer = 0;
+-   image[1].u.tex.last_layer = uv_src ? (unsigned)(uv_src->array_size - 1) : 0;
+-
+-   image[2].resource = y_dst;
+-   image[2].format = PIPE_FORMAT_R8G8B8A8_UINT;
+-   image[2].shader_access = image[2].access = PIPE_IMAGE_ACCESS_WRITE;
+-   image[2].u.tex.level = info->dst.level;
+-   image[2].u.tex.first_layer = 0;
+-   image[2].u.tex.last_layer = y_dst ? (unsigned)(y_dst->array_size - 1) : 0;
+-
+-   image[3].resource = uv_dst;
+-   image[3].format = PIPE_FORMAT_R8G8B8A8_UINT;
+-   image[3].shader_access = image[3].access = PIPE_IMAGE_ACCESS_WRITE;
+-   image[3].u.tex.level = info->dst.level;
+-   image[3].u.tex.first_layer = 0;
+-   image[3].u.tex.last_layer = uv_dst ? (unsigned)(uv_dst->array_size - 1) : 0;
+-
+    /* The sources are imported decoder frames: only their writer (if any)
+     * has to land first. Run the untile in its own compute-only batch, so
+     * the render pass of the current FBO is not split twice per untiled
+@@ -3960,7 +3927,16 @@
+    struct panfrost_batch *batch = panfrost_get_compute_only_batch(ctx);
+    if (!batch)
+       batch = panfrost_get_batch_for_fbo(ctx);
+-   pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 4, 0, image);
++
++   /* Global memory access: track the BOs (no image views do it for us). */
++   if (y_src) {
++      panfrost_batch_read_rsrc(batch, pan_resource(y_src), MESA_SHADER_COMPUTE);
++      panfrost_batch_write_rsrc(batch, pan_resource(y_dst), MESA_SHADER_COMPUTE);
++   }
++   if (uv_src) {
++      panfrost_batch_read_rsrc(batch, pan_resource(uv_src), MESA_SHADER_COMPUTE);
++      panfrost_batch_write_rsrc(batch, pan_resource(uv_dst), MESA_SHADER_COMPUTE);
++   }
+ 
+    /* launch the compute shader */
+    struct pan_mod_convert_shader_data *shader =
+@@ -3970,14 +3946,11 @@
+       .user_buffer = &consts};
+ 
+    struct pipe_grid_info grid_info = {
+-      .block[0] = 4,
+-      .last_block[0] = (width / 4) % 4,
+-      .block[1] = 16,
+-      .last_block[1] = (height / 2) % 16,
++      .block[0] = 16,
++      .block[1] = 8,
+       .block[2] = 1,
+-      .last_block[2] = 0,
+-      .grid[0] = DIV_ROUND_UP(width / 4, 4),
+-      .grid[1] = DIV_ROUND_UP(height / 2, 16),
++      .grid[0] = DIV_ROUND_UP(consts.lines, 16),
++      .grid[1] = DIV_ROUND_UP(consts.cols, 8),
+       .grid[2] = 1,
+    };
+ 
+@@ -3995,11 +3968,6 @@
+ 
+    pipe->bind_compute_state(pipe, saved_cso);
+    pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, 0, &saved_const);
+-
+-   panfrost_resource_restore_format(pan_resource(y_src), &y_src_save);
+-   panfrost_resource_restore_format(pan_resource(uv_src), &uv_src_save);
+-   panfrost_resource_restore_format(pan_resource(y_dst), &y_dst_save);
+-   panfrost_resource_restore_format(pan_resource(uv_dst), &uv_dst_save);
+ }
+ 
+ static void *
