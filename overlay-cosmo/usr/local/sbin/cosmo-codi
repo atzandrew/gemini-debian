@@ -29,7 +29,15 @@ request (CMD_ST32_SET_LOCK); it is passed on as KEY_PROG2 on a uinput
 device "Cosmo silver key", for the desktop to bind.
 
 Control: write a line to /run/cosmo-codi.cmd ("wake", "time", "battery",
-"usb", "reset", "raw <cmd> <hex payload>").
+"usb", "reset", "mouse on|off", "raw <cmd> <hex payload>").
+
+With the lid open the cover display is a touchpad (uinput device "Cosmo
+cover display touchpad"): SET_CODI_STATUS 1, 7, 1 and SET_MOUSE 1, 1 as
+Gemian codi-app sends on lid open; the STM32 then reports MOUSE_INFO frames
+(mode 3 touch, 1 move with a relative step, 2 release). The upper cover key
+(PMIC home key, KEY_PROG1) is the left button and the lower one (gpio-keys
+KEY_PROG3, GPIO11) the right button; a tap is a left click. With the lid
+shut the keys do what they did before.
 """
 import os, sys, time, struct, select, termios, signal, subprocess, errno, fcntl
 
@@ -62,6 +70,8 @@ INFO_MODEM_SIGNAL = 111
 INFO_SCREEN_OFF_TIMEOUT = 131
 COVER_STATE = 121          # sent by stock on lid close: 1, 0, 1
 SYNC_SYS_SLEEP_STATUS = 143
+SET_MOUSE = 146            # to the STM32: u8 on/off, u8 0 absolute / 1 relative
+MOUSE_INFO = 147           # from the STM32: u8 mode, s16 x, s16 y
 SYNC_RIGHT_USB_OTG_STATUS = 144   # u16 type: 0 left, 1, 2 (stock F14: 2 then 1)
 
 def log(*a):
@@ -147,10 +157,77 @@ class SilverKey:
             os.write(self.fd, EVENT.pack(0, 0, EV_KEY, KEY_PROG2, value))
             os.write(self.fd, EVENT.pack(0, 0, EV_SYN, 0, 0))
 
+EV_REL, REL_X, REL_Y, BTN_LEFT, BTN_RIGHT = 2, 0, 1, 0x110, 0x111
+UI_SET_RELBIT = 0x40045566
+KEY_PROG3 = 202
+# Touchpad feel: GAIN scales the STM32's steps; each TICK seconds SHARE of
+# the move still owed is paid out, so the pointer glides instead of jumping
+# 20-50 units every 35 ms.
+GAIN, SHARE, TICK = 0.8, 0.55, 0.008
+
+class TouchPad:
+    """Cover display as a touchpad: uinput relative pointer, two buttons.
+
+    Protocol and tap rule from Gemian codi-app (CodiFunctions.MouseInfo):
+    mode 3 followed by mode 2 is a tap; steps beyond +-200 are noise; the
+    cover display is turned against the main screen, so x and y swap and
+    change sign.
+    """
+    def __init__(self):
+        if not os.path.exists("/dev/uinput"):
+            subprocess.run(["modprobe", "uinput"], check=False)
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_LEFT)
+        fcntl.ioctl(self.fd, UI_SET_KEYBIT, BTN_RIGHT)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_REL)
+        fcntl.ioctl(self.fd, UI_SET_RELBIT, REL_X)
+        fcntl.ioctl(self.fd, UI_SET_RELBIT, REL_Y)
+        os.write(self.fd, struct.pack("80sHHHHi256i", b"Cosmo cover display touchpad",
+                                      BUS_VIRTUAL, 0, 0, 0, 0, *([0] * 256)))
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+        self.tap = False
+        self.px = self.py = 0.0     # move still to pay out
+
+    def emit(self, etype, code, value):
+        os.write(self.fd, EVENT.pack(0, 0, etype, code, value))
+
+    def button(self, code, value):
+        self.emit(EV_KEY, code, value)
+        self.emit(EV_SYN, 0, 0)
+
+    def info(self, mode, x, y):
+        if self.tap and mode == 2:
+            self.tap = False
+            self.button(BTN_LEFT, 1)
+            self.button(BTN_LEFT, 0)
+            return
+        self.tap = mode == 3
+        if abs(x) > 200 or abs(y) > 200:
+            return
+        self.px += -y * GAIN
+        self.py += -x * GAIN
+        self.tick()
+
+    def busy(self):
+        return abs(self.px) >= 1 or abs(self.py) >= 1
+
+    def tick(self):
+        sx = self.px if abs(self.px) < 3 else self.px * SHARE
+        sy = self.py if abs(self.py) < 3 else self.py * SHARE
+        dx, dy = int(sx), int(sy)
+        self.px -= dx
+        self.py -= dy
+        if dx or dy:
+            self.emit(EV_REL, REL_X, dx)
+            self.emit(EV_REL, REL_Y, dy)
+            self.emit(EV_SYN, 0, 0)
+
 class Link:
     def __init__(self):
         self.fd = os.open(TTY, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         self.silver = None
+        self.pad = None
         a = termios.tcgetattr(self.fd)
         a[0] = 0                                    # iflag: raw
         a[1] = 0                                    # oflag
@@ -238,6 +315,11 @@ class Link:
             log("silver key, payload", payload.hex(" "))
             if self.silver is not None:
                 self.silver.press()
+        elif cmd == MOUSE_INFO and len(payload) >= 5:
+            if self.pad is not None:
+                self.pad.info(*struct.unpack_from(">Bhh", payload))
+        elif cmd == SET_MOUSE:
+            pass                    # the STM32's answer to SET_MOUSE
         elif cmd in REPLIES:
             reply, build = REPLIES[cmd]
             self.send(reply, build())
@@ -272,6 +354,13 @@ def reset_stm32():
     subprocess.run(["gpioset", "-t", "100ms,0", "-c", "gpiochip0", RESET_GPIO + "=1"], check=True)
     subprocess.run(["gpioset", "-t", "0", "-c", "gpiochip0", RESET_GPIO + "=0"], check=True)
 
+def touchpad(link, on):
+    # Gemian codi-app on lid open: SetCoDiStatus(1, 7, 1), SetMouse(1, 1);
+    # SetMouse alone is refused (answer ff ff).
+    if on:
+        link.send(COVER_STATE, u32(1) + u32(7) + u32(1))
+    link.send(SET_MOUSE, bytes([on, 1]))
+
 def open_ctl():
     try:
         os.unlink(CTL)
@@ -297,6 +386,8 @@ def control(link, line):
         time.sleep(3)
         link.wake()
         right_usb(link)
+    elif words[0] == "mouse" and len(words) == 2 and words[1] in ("on", "off"):
+        touchpad(link, words[1] == "on")
     elif words[0] == "raw" and len(words) >= 2:
         link.send(int(words[1], 0), bytes.fromhex("".join(words[2:])))
     else:
@@ -343,6 +434,10 @@ def main():
         link.silver = SilverKey()
     except OSError as e:
         log("no silver key input:", e)
+    try:
+        link.pad = TouchPad()
+    except OSError as e:
+        log("no touchpad input:", e)
     reset_stm32()
     log("stm32 reset, link open on", TTY)
     ctl = open_ctl()
@@ -359,8 +454,10 @@ def main():
         keyboard_inhibit(closed)
         if closed:
             link.wake()
+            touchpad(link, False)
         else:
             link.send(INFO_COVER_STATUS, u16(1))
+            touchpad(link, True)
 
     woke = False
     start = time.monotonic()
@@ -369,9 +466,26 @@ def main():
     ctlbuf = b""
     while True:
         fds = [link.fd, ctl] + [f for f in (lid, keys) if f is not None]
-        r, _, _ = select.select(fds, [], [], 5)
+        pad = link.pad
+        moving = pad is not None and pad.busy()
+        r, _, _ = select.select(fds, [], [], TICK if moving else 5)
+        if moving:
+            pad.tick()
         if lid is not None and lid in r:
-            for closed in events(lid, EV_SW, SW_LID):
+            # gpio-keys carries the lid switch and the lower cover key
+            try:
+                raw = os.read(lid, EVENT.size * 16)
+            except BlockingIOError:
+                raw = b""
+            lid_events = []
+            for i in range(0, len(raw) - EVENT.size + 1, EVENT.size):
+                _, _, t, c, value = EVENT.unpack_from(raw, i)
+                if t == EV_SW and c == SW_LID:
+                    lid_events.append(value)
+                elif (t == EV_KEY and c == KEY_PROG3 and value in (0, 1)
+                      and lid_shut is False and pad is not None):
+                    pad.button(BTN_RIGHT, value)
+            for closed in lid_events:
                 log("lid", "closed" if closed else "opened")
                 lid_changed(bool(closed))
         # A lid event can be missed across suspend (seen 2026-11-09: the
@@ -384,7 +498,10 @@ def main():
                 lid_changed(closed)
         if keys is not None and keys in r:
             for value in events(keys, EV_KEY, KEY_PROG1):
-                if value == 1:
+                if lid_shut is False and pad is not None:
+                    if value in (0, 1):
+                        pad.button(BTN_LEFT, value)
+                elif value == 1:
                     log("side key: cover display on")
                     link.wake()
         if link.fd in r:
@@ -402,10 +519,15 @@ def main():
         if not woke and now - start > 3:
             link.wake()
             right_usb(link)
+            if lid_shut is False:
+                link.send(INFO_COVER_STATUS, u16(1))
+                touchpad(link, True)
             woke = True
         if now >= next_tick:
             next_tick = now + 60
             link.send(INFO_DATETIME, time_payload())
+            if lid_shut is False:
+                touchpad(link, True)    # re-arm: the lid-close sequence turns it off
             bat = battery_payload()
             if bat != last_bat:
                 link.send(INFO_BATTERY_LEVEL, bat)
