@@ -1,0 +1,912 @@
+panfrost: enable blit-based texture transfers (backport of Mesa MR !42613)
+
+Backport to 26.1.6 of https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/42613
+(open, not merged as of 2026-12-01): panfrost: clear shader image mask on
+trailing unbinds (!42563); u_blitter: use fragment position for unscaled TXF
+blits (!42679); panfrost: use fragment position for blitter TXF coordinates;
+st/mesa: skip TexSubImage for allocation-only TexImage; panfrost: enable
+hardware texture conversion (PIPE_TEXTURE_TRANSFER_BLIT, arch >= 6).
+26.1.6 still has the load_level_zero/has_tex_lz blitter argument that main
+removed: kept, with use_txf_fragcoord added after it. The G610 CI expectation
+change is left out.
+
+Why (Astro, Mali-G57): with texture_transfer_modes = 0 every glTexSubImage
+from a PBO took st's CPU fallback, reading the PBO through its
+write-combined mapping: 42 % of Firefox's WebRender thread in
+_mesa_memcpy_texture, 36 % of renders over 7 ms (MotionMark Images).
+With this: GPU PBO upload, 4 % over 7 ms; a full-screen coordinate pattern
+is pixel-identical to the CPU path (astro-linux618 docs/firefox-perf.md).
+---
+diff --git a/src/gallium/auxiliary/util/u_blitter.c b/src/gallium/auxiliary/util/u_blitter.c
+index 64d06cc..60f10c6 100644
+--- a/src/gallium/auxiliary/util/u_blitter.c
++++ b/src/gallium/auxiliary/util/u_blitter.c
+@@ -87,17 +87,19 @@ struct blitter_context_priv
+    /* FS which outputs a color from a texture where
+     * the 1st index indicates the texture type / destination type,
+     * the 2nd index is the PIPE_TEXTURE_* to be sampled,
+-    * the 3rd index is 0 = use TEX, 1 = use TXF.
++    * the 3rd index is 0 = use TEX, 1 = use TXF,
++    * the 4th index is 0 = use texcoord input, 1 = use fragcoord input.
+     */
+-   void *fs_texfetch_col[5][PIPE_MAX_TEXTURE_TYPES][2];
++   void *fs_texfetch_col[5][PIPE_MAX_TEXTURE_TYPES][2][2];
+ 
+    /* FS which outputs a depth from a texture, where
+     * the 1st index is the PIPE_TEXTURE_* to be sampled,
+-    * the 2nd index is 0 = use TEX, 1 = use TXF.
++    * the 2nd index is 0 = use TEX, 1 = use TXF,
++    * the 3rd index is 0 = use texcoord input, 1 = use fragcoord input.
+     */
+-   void *fs_texfetch_depth[PIPE_MAX_TEXTURE_TYPES][2];
+-   void *fs_texfetch_depthstencil[PIPE_MAX_TEXTURE_TYPES][2];
+-   void *fs_texfetch_stencil[PIPE_MAX_TEXTURE_TYPES][2];
++   void *fs_texfetch_depth[PIPE_MAX_TEXTURE_TYPES][2][2];
++   void *fs_texfetch_depthstencil[PIPE_MAX_TEXTURE_TYPES][2][2];
++   void *fs_texfetch_stencil[PIPE_MAX_TEXTURE_TYPES][2][2];
+ 
+    /* FS which outputs one sample from a multisample texture. */
+    void *fs_texfetch_col_msaa[5][PIPE_MAX_TEXTURE_TYPES];
+@@ -486,20 +488,26 @@ void util_blitter_destroy(struct blitter_context *blitter)
+    for (i = 0; i < PIPE_MAX_TEXTURE_TYPES; i++) {
+       for (unsigned type = 0; type < ARRAY_SIZE(ctx->fs_texfetch_col); ++type) {
+          for (unsigned inst = 0; inst < 2; inst++) {
+-            if (ctx->fs_texfetch_col[type][i][inst])
+-               ctx->delete_fs_state(pipe, ctx->fs_texfetch_col[type][i][inst]);
++            for (unsigned fc = 0; fc < 2; fc++) {
++               if (ctx->fs_texfetch_col[type][i][inst][fc])
++                  ctx->delete_fs_state(pipe,
++                                       ctx->fs_texfetch_col[type][i][inst][fc]);
++            }
+          }
+          if (ctx->fs_texfetch_col_msaa[type][i])
+             ctx->delete_fs_state(pipe, ctx->fs_texfetch_col_msaa[type][i]);
+       }
+ 
+       for (unsigned inst = 0; inst < 2; inst++) {
+-         if (ctx->fs_texfetch_depth[i][inst])
+-            ctx->delete_fs_state(pipe, ctx->fs_texfetch_depth[i][inst]);
+-         if (ctx->fs_texfetch_depthstencil[i][inst])
+-            ctx->delete_fs_state(pipe, ctx->fs_texfetch_depthstencil[i][inst]);
+-         if (ctx->fs_texfetch_stencil[i][inst])
+-            ctx->delete_fs_state(pipe, ctx->fs_texfetch_stencil[i][inst]);
++         for (unsigned fc = 0; fc < 2; fc++) {
++            if (ctx->fs_texfetch_depth[i][inst][fc])
++               ctx->delete_fs_state(pipe, ctx->fs_texfetch_depth[i][inst][fc]);
++            if (ctx->fs_texfetch_depthstencil[i][inst][fc])
++               ctx->delete_fs_state(pipe,
++                                    ctx->fs_texfetch_depthstencil[i][inst][fc]);
++            if (ctx->fs_texfetch_stencil[i][inst][fc])
++               ctx->delete_fs_state(pipe, ctx->fs_texfetch_stencil[i][inst][fc]);
++         }
+       }
+ 
+       for (unsigned ss = 0; ss < 2; ss++) {
+@@ -955,6 +963,32 @@ util_pipe_tex_to_tgsi_tex(enum pipe_texture_target pipe_tex_target,
+    }
+ }
+ 
++/* The set of targets a TXF blit can address. Cubes are excluded; keep
++ * util_blitter_blit_with_txf and blitter_use_txf_fragcoord in agreement by
++ * routing both through this predicate.
++ */
++static bool
++blitter_target_supports_txf(enum pipe_texture_target target)
++{
++   return target != PIPE_TEXTURE_CUBE &&
++          target != PIPE_TEXTURE_CUBE_ARRAY;
++}
++
++static bool
++blitter_use_txf_fragcoord(struct blitter_context_priv *ctx,
++                          enum pipe_texture_target target,
++                          unsigned nr_samples, bool use_txf)
++{
++   /* MSAA blits use different fragment shader coordinate paths. Cubes never use
++    * TXF, but shader caching requests cube+TXF shaders, so the target check is
++    * still needed here.
++    */
++   return ctx->base.use_txf_fragcoord &&
++          use_txf &&
++          nr_samples <= 1 &&
++          blitter_target_supports_txf(target);
++}
++
+ static void *blitter_get_fs_texfetch_col(struct blitter_context_priv *ctx,
+                                          enum pipe_format src_format,
+                                          enum pipe_format dst_format,
+@@ -962,7 +996,8 @@ static void *blitter_get_fs_texfetch_col(struct blitter_context_priv *ctx,
+                                          unsigned src_nr_samples,
+                                          unsigned dst_nr_samples,
+                                          unsigned filter,
+-                                         bool use_txf)
++                                         bool use_txf,
++                                         bool *out_use_txf_fragcoord)
+ {
+    struct pipe_context *pipe = ctx->base.pipe;
+    enum tgsi_texture_type tgsi_tex =
+@@ -973,6 +1008,9 @@ static void *blitter_get_fs_texfetch_col(struct blitter_context_priv *ctx,
+ 
+    assert(target < PIPE_MAX_TEXTURE_TYPES);
+ 
++   if (out_use_txf_fragcoord)
++      *out_use_txf_fragcoord = false;
++
+    if (util_format_is_pure_uint(src_format)) {
+       stype = TGSI_RETURN_TYPE_UINT;
+       if (util_format_is_pure_uint(dst_format)) {
+@@ -1051,11 +1089,16 @@ static void *blitter_get_fs_texfetch_col(struct blitter_context_priv *ctx,
+       return *shader;
+    } else {
+       void **shader;
++      bool use_txf_fragcoord =
++         blitter_use_txf_fragcoord(ctx, target, src_nr_samples, use_txf);
++
++      if (out_use_txf_fragcoord)
++         *out_use_txf_fragcoord = use_txf_fragcoord;
+ 
+       if (use_txf)
+-         shader = &ctx->fs_texfetch_col[type][target][1];
++         shader = &ctx->fs_texfetch_col[type][target][1][use_txf_fragcoord];
+       else
+-         shader = &ctx->fs_texfetch_col[type][target][0];
++         shader = &ctx->fs_texfetch_col[type][target][0][0];
+ 
+       /* Create the fragment shader on-demand. */
+       if (!*shader) {
+@@ -1064,6 +1107,7 @@ static void *blitter_get_fs_texfetch_col(struct blitter_context_priv *ctx,
+                                                  stype, dtype,
+                                                  ctx->has_tex_lz,
+                                                  use_txf,
++                                                 use_txf_fragcoord,
+                                                  ctx->use_persp);
+       }
+ 
+@@ -1113,12 +1157,16 @@ static inline
+ void *blitter_get_fs_texfetch_depth(struct blitter_context_priv *ctx,
+                                     enum pipe_texture_target target,
+                                     unsigned src_samples, unsigned dst_samples,
+-                                    bool use_txf)
++                                    bool use_txf,
++                                    bool *out_use_txf_fragcoord)
+ {
+    struct pipe_context *pipe = ctx->base.pipe;
+ 
+    assert(target < PIPE_MAX_TEXTURE_TYPES);
+ 
++   if (out_use_txf_fragcoord)
++      *out_use_txf_fragcoord = false;
++
+    if (src_samples > 1) {
+       bool sample_shading = ctx->has_sample_shading && src_samples > 1 &&
+                             src_samples == dst_samples;
+@@ -1137,11 +1185,16 @@ void *blitter_get_fs_texfetch_depth(struct blitter_context_priv *ctx,
+       return *shader;
+    } else {
+       void **shader;
++      bool use_txf_fragcoord =
++         blitter_use_txf_fragcoord(ctx, target, src_samples, use_txf);
++
++      if (out_use_txf_fragcoord)
++         *out_use_txf_fragcoord = use_txf_fragcoord;
+ 
+       if (use_txf)
+-         shader = &ctx->fs_texfetch_depth[target][1];
++         shader = &ctx->fs_texfetch_depth[target][1][use_txf_fragcoord];
+       else
+-         shader = &ctx->fs_texfetch_depth[target][0];
++         shader = &ctx->fs_texfetch_depth[target][0][0];
+ 
+       /* Create the fragment shader on-demand. */
+       if (!*shader) {
+@@ -1150,6 +1203,7 @@ void *blitter_get_fs_texfetch_depth(struct blitter_context_priv *ctx,
+          tgsi_tex = util_pipe_tex_to_tgsi_tex(target, 0);
+          *shader = util_make_fs_blit_zs(pipe, PIPE_MASK_Z, tgsi_tex,
+                                         ctx->has_tex_lz, use_txf,
++                                        use_txf_fragcoord,
+                                         ctx->use_persp);
+       }
+ 
+@@ -1161,12 +1215,16 @@ static inline
+ void *blitter_get_fs_texfetch_depthstencil(struct blitter_context_priv *ctx,
+                                            enum pipe_texture_target target,
+                                            unsigned src_samples,
+-                                           unsigned dst_samples, bool use_txf)
++                                           unsigned dst_samples, bool use_txf,
++                                           bool *out_use_txf_fragcoord)
+ {
+    struct pipe_context *pipe = ctx->base.pipe;
+ 
+    assert(target < PIPE_MAX_TEXTURE_TYPES);
+ 
++   if (out_use_txf_fragcoord)
++      *out_use_txf_fragcoord = false;
++
+    if (src_samples > 1) {
+       bool sample_shading = ctx->has_sample_shading && src_samples > 1 &&
+                             src_samples == dst_samples;
+@@ -1186,11 +1244,16 @@ void *blitter_get_fs_texfetch_depthstencil(struct blitter_context_priv *ctx,
+       return *shader;
+    } else {
+       void **shader;
++      bool use_txf_fragcoord =
++         blitter_use_txf_fragcoord(ctx, target, src_samples, use_txf);
++
++      if (out_use_txf_fragcoord)
++         *out_use_txf_fragcoord = use_txf_fragcoord;
+ 
+       if (use_txf)
+-         shader = &ctx->fs_texfetch_depthstencil[target][1];
++         shader = &ctx->fs_texfetch_depthstencil[target][1][use_txf_fragcoord];
+       else
+-         shader = &ctx->fs_texfetch_depthstencil[target][0];
++         shader = &ctx->fs_texfetch_depthstencil[target][0][0];
+ 
+       /* Create the fragment shader on-demand. */
+       if (!*shader) {
+@@ -1199,6 +1262,7 @@ void *blitter_get_fs_texfetch_depthstencil(struct blitter_context_priv *ctx,
+          tgsi_tex = util_pipe_tex_to_tgsi_tex(target, 0);
+          *shader = util_make_fs_blit_zs(pipe, PIPE_MASK_ZS, tgsi_tex,
+                                         ctx->has_tex_lz, use_txf,
++                                        use_txf_fragcoord,
+                                         ctx->use_persp);
+       }
+ 
+@@ -1210,12 +1274,16 @@ static inline
+ void *blitter_get_fs_texfetch_stencil(struct blitter_context_priv *ctx,
+                                       enum pipe_texture_target target,
+                                       unsigned src_samples, unsigned dst_samples,
+-                                      bool use_txf)
++                                      bool use_txf,
++                                      bool *out_use_txf_fragcoord)
+ {
+    struct pipe_context *pipe = ctx->base.pipe;
+ 
+    assert(target < PIPE_MAX_TEXTURE_TYPES);
+ 
++   if (out_use_txf_fragcoord)
++      *out_use_txf_fragcoord = false;
++
+    if (src_samples > 1) {
+       bool sample_shading = ctx->has_sample_shading && src_samples > 1 &&
+                             src_samples == dst_samples;
+@@ -1235,11 +1303,16 @@ void *blitter_get_fs_texfetch_stencil(struct blitter_context_priv *ctx,
+       return *shader;
+    } else {
+       void **shader;
++      bool use_txf_fragcoord =
++         blitter_use_txf_fragcoord(ctx, target, src_samples, use_txf);
++
++      if (out_use_txf_fragcoord)
++         *out_use_txf_fragcoord = use_txf_fragcoord;
+ 
+       if (use_txf)
+-         shader = &ctx->fs_texfetch_stencil[target][1];
++         shader = &ctx->fs_texfetch_stencil[target][1][use_txf_fragcoord];
+       else
+-         shader = &ctx->fs_texfetch_stencil[target][0];
++         shader = &ctx->fs_texfetch_stencil[target][0][0];
+ 
+       /* Create the fragment shader on-demand. */
+       if (!*shader) {
+@@ -1248,6 +1321,7 @@ void *blitter_get_fs_texfetch_stencil(struct blitter_context_priv *ctx,
+          tgsi_tex = util_pipe_tex_to_tgsi_tex(target, 0);
+          *shader = util_make_fs_blit_zs(pipe, PIPE_MASK_S, tgsi_tex,
+                                         ctx->has_tex_lz, use_txf,
++                                        use_txf_fragcoord,
+                                         ctx->use_persp);
+       }
+ 
+@@ -1303,30 +1377,36 @@ void util_blitter_cache_all_shaders(struct blitter_context *blitter)
+              */
+             blitter_get_fs_texfetch_col(ctx, PIPE_FORMAT_R32_FLOAT,
+                                         PIPE_FORMAT_R32_FLOAT, target,
+-                                        samples, samples, 0, use_txf);
++                                        samples, samples, 0, use_txf, NULL);
+             blitter_get_fs_texfetch_col(ctx, PIPE_FORMAT_R32_UINT,
+                                         PIPE_FORMAT_R32_UINT, target,
+-                                        samples, samples, 0, use_txf);
++                                        samples, samples, 0, use_txf, NULL);
+             blitter_get_fs_texfetch_col(ctx, PIPE_FORMAT_R32_UINT,
+                                         PIPE_FORMAT_R32_SINT, target,
+-                                        samples, samples, 0, use_txf);
++                                        samples, samples, 0, use_txf, NULL);
+             blitter_get_fs_texfetch_col(ctx, PIPE_FORMAT_R32_SINT,
+                                         PIPE_FORMAT_R32_SINT, target,
+-                                        samples, samples, 0, use_txf);
++                                        samples, samples, 0, use_txf, NULL);
+             blitter_get_fs_texfetch_col(ctx, PIPE_FORMAT_R32_SINT,
+                                         PIPE_FORMAT_R32_UINT, target,
+-                                        samples, samples, 0, use_txf);
+-            blitter_get_fs_texfetch_depth(ctx, target, samples, samples, use_txf);
++                                        samples, samples, 0, use_txf, NULL);
++            blitter_get_fs_texfetch_depth(ctx, target, samples, samples, use_txf,
++                                          NULL);
+             if (ctx->has_stencil_export) {
+-               blitter_get_fs_texfetch_depthstencil(ctx, target, samples, samples, use_txf);
+-               blitter_get_fs_texfetch_stencil(ctx, target, samples, samples, use_txf);
++               blitter_get_fs_texfetch_depthstencil(ctx, target, samples, samples, use_txf,
++                                                    NULL);
++               blitter_get_fs_texfetch_stencil(ctx, target, samples, samples, use_txf,
++                                               NULL);
+             }
+ 
+             if (samples == 2) {
+-               blitter_get_fs_texfetch_depth(ctx, target, samples, 1, use_txf);
++               blitter_get_fs_texfetch_depth(ctx, target, samples, 1, use_txf,
++                                             NULL);
+                if (ctx->has_stencil_export) {
+-                  blitter_get_fs_texfetch_depthstencil(ctx, target, samples, 1, use_txf);
+-                  blitter_get_fs_texfetch_stencil(ctx, target, samples, 1, use_txf);
++                  blitter_get_fs_texfetch_depthstencil(ctx, target, samples, 1, use_txf,
++                                                       NULL);
++                  blitter_get_fs_texfetch_stencil(ctx, target, samples, 1, use_txf,
++                                                  NULL);
+                }
+             }
+ 
+@@ -1347,13 +1427,13 @@ void util_blitter_cache_all_shaders(struct blitter_context *blitter)
+ 
+                   blitter_get_fs_texfetch_col(ctx, PIPE_FORMAT_R32_FLOAT,
+                                               PIPE_FORMAT_R32_FLOAT, target,
+-                                              j, 1, f, use_txf);
++                                              j, 1, f, use_txf, NULL);
+                   blitter_get_fs_texfetch_col(ctx, PIPE_FORMAT_R32_UINT,
+                                               PIPE_FORMAT_R32_UINT, target,
+-                                              j, 1, f, use_txf);
++                                              j, 1, f, use_txf, NULL);
+                   blitter_get_fs_texfetch_col(ctx, PIPE_FORMAT_R32_SINT,
+                                               PIPE_FORMAT_R32_SINT, target,
+-                                              j, 1, f, use_txf);
++                                              j, 1, f, use_txf, NULL);
+                }
+             }
+          }
+@@ -1818,14 +1898,42 @@ blitter_draw_tex(struct blitter_context_priv *ctx,
+                  unsigned src_width0, unsigned src_height0,
+                  int src_x1, int src_y1, int src_x2, int src_y2,
+                  float layer, unsigned sample,
+-                 bool uses_txf, enum blitter_attrib_type type)
++                 bool uses_txf, bool use_txf_fragcoord,
++                 enum blitter_attrib_type type)
+ {
+    struct blitter_attrib coord;
+    blitter_get_vs_func get_vs = get_vs_passthrough_pos_generic;
+ 
+-   get_texcoords(src, src_width0, src_height0,
+-                 src_x1, src_y1, src_x2, src_y2, layer, sample,
+-                 uses_txf, &coord);
++   if (use_txf_fragcoord) {
++      assert(dst_x2 != dst_x1 && dst_y2 != dst_y1);
++
++      float scale_x = (src_x2 - src_x1) / (float)(dst_x2 - dst_x1);
++      float scale_y = (src_y2 - src_y1) / (float)(dst_y2 - dst_y1);
++
++      /* TXF blits are unscaled, so the scales are exactly +-1. */
++      assert(fabsf(scale_x) == 1.0f && fabsf(scale_y) == 1.0f);
++
++      /* The fragment shader computes src = floor(pos) * scale + offset, so
++       * fold the half texel that moves floor(pos) to the pixel center into
++       * the offset. These values are exact in f32 and passed as flat inputs:
++       *
++       *   x = scale_x (exactly +-1)
++       *   y = scale_y * (layer + 0.25): the sign carries scale_y and
++       *       truncating the magnitude recovers the layer -- an integer
++       *       array layer or the half-integer 3D slice center from
++       *       do_blits, both below 2^21, so the bias stays exact
++       *   zw = the biased offsets
++       */
++      coord.texcoord.x1 = coord.texcoord.x2 = scale_x;
++      coord.texcoord.y1 = coord.texcoord.y2 = scale_y * (layer + 0.25f);
++      coord.texcoord.z = src_x1 - scale_x * dst_x1 + 0.5f * scale_x;
++      coord.texcoord.w = src_y1 - scale_y * dst_y1 + 0.5f * scale_y;
++      type = UTIL_BLITTER_ATTRIB_TEXCOORD_XYZW;
++   } else {
++      get_texcoords(src, src_width0, src_height0,
++                    src_x1, src_y1, src_x2, src_y2, layer, sample,
++                    uses_txf, &coord);
++   }
+ 
+    if (src->target == PIPE_TEXTURE_CUBE ||
+        src->target == PIPE_TEXTURE_CUBE_ARRAY) {
+@@ -1857,7 +1965,8 @@ static void do_blits(struct blitter_context_priv *ctx,
+                      unsigned src_height0,
+                      const struct pipe_box *srcbox,
+                      bool is_zsbuf,
+-                     bool uses_txf, bool sample0_only,
++                     bool uses_txf, bool use_txf_fragcoord,
++                     bool sample0_only,
+                      unsigned dst_sample)
+ {
+    struct pipe_context *pipe = ctx->base.pipe;
+@@ -1895,7 +2004,8 @@ static void do_blits(struct blitter_context_priv *ctx,
+                        dstbox->y + dstbox->height,
+                        src, src_width0, src_height0, srcbox->x, srcbox->y,
+                        srcbox->x + srcbox->width, srcbox->y + srcbox->height,
+-                       0, 0, uses_txf, UTIL_BLITTER_ATTRIB_TEXCOORD_XY);
++                       0, 0, uses_txf, use_txf_fragcoord,
++                       UTIL_BLITTER_ATTRIB_TEXCOORD_XY);
+    } else {
+       /* Set framebuffer state. */
+       struct pipe_surface *psurf = is_zsbuf ? &fb_state.zsbuf : &fb_state.cbufs[0];
+@@ -1955,6 +2065,7 @@ static void do_blits(struct blitter_context_priv *ctx,
+                                 srcbox->x + srcbox->width,
+                                 srcbox->y + srcbox->height,
+                                 srcbox->z + src_z, 0, uses_txf,
++                                use_txf_fragcoord,
+                                 UTIL_BLITTER_ATTRIB_TEXCOORD_XYZW);
+             } else {
+                if (pipe->set_min_samples)
+@@ -1970,6 +2081,7 @@ static void do_blits(struct blitter_context_priv *ctx,
+                                    srcbox->x + srcbox->width,
+                                    srcbox->y + srcbox->height,
+                                    srcbox->z + src_z, i, uses_txf,
++                                   use_txf_fragcoord,
+                                    UTIL_BLITTER_ATTRIB_TEXCOORD_XYZW);
+                }
+             }
+@@ -1986,6 +2098,7 @@ static void do_blits(struct blitter_context_priv *ctx,
+                              srcbox->x + srcbox->width,
+                              srcbox->y + srcbox->height,
+                              srcbox->z + src_z, 0, uses_txf,
++                             use_txf_fragcoord,
+                              UTIL_BLITTER_ATTRIB_TEXCOORD_XYZW);
+          }
+ 
+@@ -2022,8 +2135,7 @@ bool util_blitter_blit_with_txf(struct blitter_context *blitter,
+    if (ctx->has_txf_txq &&
+        !is_scaled &&
+        filter == PIPE_TEX_FILTER_NEAREST &&
+-       src->target != PIPE_TEXTURE_CUBE &&
+-       src->target != PIPE_TEXTURE_CUBE_ARRAY) {
++       blitter_target_supports_txf(src->target)) {
+       int src_width = u_minify(src_width0, src->u.tex.first_level);
+       int src_height = u_minify(src_height0, src->u.tex.first_level);
+       int src_depth = src->u.tex.last_layer + 1;
+@@ -2117,6 +2229,14 @@ void util_blitter_blit_generic(struct blitter_context *blitter,
+ 
+    void *fs = fs_override;
+ 
++   /* Whether the draw packs the fragcoord encoding into the coordinate
++    * attribute. Only the texfetch shaders decode it, so each texfetch helper
++    * below reports whether it selected a fragcoord shader; the pack_color_zs
++    * shaders and caller-supplied shaders consume the plain texcoord attribute
++    * and leave this off.
++    */
++   bool use_txf_fragcoord = false;
++
+    /* Blend, DSA, fragment shader. */
+    if (dst_has_depth && dst_has_stencil) {
+       pipe->bind_blend_state(pipe, ctx->blend[0][0]);
+@@ -2131,7 +2251,8 @@ void util_blitter_blit_generic(struct blitter_context *blitter,
+          } else {
+             fs = blitter_get_fs_texfetch_depthstencil(ctx, src_target,
+                                                       src_samples, dst_samples,
+-                                                      use_txf);
++                                                      use_txf,
++                                                      &use_txf_fragcoord);
+          }
+       }
+    } else if (dst_has_depth) {
+@@ -2147,7 +2268,8 @@ void util_blitter_blit_generic(struct blitter_context *blitter,
+                                               dst->format, false);
+          } else {
+             fs = blitter_get_fs_texfetch_depth(ctx, src_target, src_samples,
+-                                               dst_samples, use_txf);
++                                               dst_samples, use_txf,
++                                               &use_txf_fragcoord);
+          }
+       }
+    } else if (dst_has_stencil) {
+@@ -2158,7 +2280,8 @@ void util_blitter_blit_generic(struct blitter_context *blitter,
+       assert(src_has_stencil); /* unpacking from color is unsupported */
+       if (!fs) {
+          fs = blitter_get_fs_texfetch_stencil(ctx, src_target, src_samples,
+-                                              dst_samples, use_txf);
++                                              dst_samples, use_txf,
++                                              &use_txf_fragcoord);
+       }
+    } else {
+       unsigned colormask = mask & PIPE_MASK_RGBA;
+@@ -2176,7 +2299,8 @@ void util_blitter_blit_generic(struct blitter_context *blitter,
+          } else {
+             fs = blitter_get_fs_texfetch_col(ctx, src->format, dst->format,
+                                              src_target, src_samples,
+-                                             dst_samples, filter, use_txf);
++                                             dst_samples, filter, use_txf,
++                                             &use_txf_fragcoord);
+          }
+       }
+    }
+@@ -2262,8 +2386,8 @@ void util_blitter_blit_generic(struct blitter_context *blitter,
+ 
+    ctx->single_triangle_active = ctx->base.use_single_triangle;
+    do_blits(ctx, dst, dstbox, src, src_width0, src_height0,
+-            srcbox, dst_has_depth || dst_has_stencil, use_txf, sample0_only,
+-            dst_sample);
++            srcbox, dst_has_depth || dst_has_stencil, use_txf,
++            use_txf_fragcoord, sample0_only, dst_sample);
+    ctx->single_triangle_active = false;
+    util_blitter_unset_running_flag(blitter);
+ out:
+@@ -2358,13 +2482,15 @@ void util_blitter_generate_mipmap(struct blitter_context *blitter,
+       pipe->bind_depth_stencil_alpha_state(pipe,
+                                            ctx->dsa_write_depth_keep_stencil);
+       ctx->bind_fs_state(pipe,
+-                         blitter_get_fs_texfetch_depth(ctx, target, 1, 1, false));
++                         blitter_get_fs_texfetch_depth(ctx, target, 1, 1, false,
++                                                       NULL));
+    } else {
+       pipe->bind_blend_state(pipe, ctx->blend[PIPE_MASK_RGBA][0]);
+       pipe->bind_depth_stencil_alpha_state(pipe, ctx->dsa_keep_depth_stencil);
+       ctx->bind_fs_state(pipe,
+             blitter_get_fs_texfetch_col(ctx, tex->format, tex->format, target,
+-                                        1, 1, PIPE_TEX_FILTER_LINEAR, false));
++                                        1, 1, PIPE_TEX_FILTER_LINEAR, false,
++                                        NULL));
+    }
+ 
+    if (target == PIPE_TEXTURE_RECT) {
+@@ -2408,7 +2534,7 @@ void util_blitter_generate_mipmap(struct blitter_context *blitter,
+       pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 1, 0, &src_view);
+ 
+       do_blits(ctx, &dst_templ, &dstbox, src_view, tex->width0, tex->height0,
+-               &srcbox, is_depth, false, false, 0);
++               &srcbox, is_depth, false, false, false, 0);
+ 
+       pipe_sampler_view_reference(&src_view, NULL);
+    }
+diff --git a/src/gallium/auxiliary/util/u_blitter.h b/src/gallium/auxiliary/util/u_blitter.h
+index b9d07ef..383ae99 100644
+--- a/src/gallium/auxiliary/util/u_blitter.h
++++ b/src/gallium/auxiliary/util/u_blitter.h
+@@ -98,6 +98,16 @@ struct blitter_context
+    bool use_index_buffer;
+    bool use_single_triangle;
+ 
++   /* Compute TXF blit coordinates from the fragment position instead of
++    * interpolating a coordinate varying. For hardware whose varying
++    * interpolation is too imprecise to address texels exactly in wide
++    * unscaled blits, but whose fragment position is exact. The generated
++    * shaders declare POSITION per pipe_caps.fs_position_is_sysval.
++    *
++    * Set this before the first blitter operation or shader-cache warmup.
++    */
++   bool use_txf_fragcoord;
++
+    /* Private members, really. */
+    struct pipe_context *pipe; /**< pipe context */
+ 
+diff --git a/src/gallium/auxiliary/util/u_simple_shaders.c b/src/gallium/auxiliary/util/u_simple_shaders.c
+index aee3d31..d6acfc7 100644
+--- a/src/gallium/auxiliary/util/u_simple_shaders.c
++++ b/src/gallium/auxiliary/util/u_simple_shaders.c
+@@ -36,6 +36,7 @@
+ 
+ 
+ #include "pipe/p_context.h"
++#include "pipe/p_screen.h"
+ #include "pipe/p_shader_tokens.h"
+ #include "pipe/p_state.h"
+ #include "util/u_simple_shaders.h"
+@@ -199,14 +200,29 @@ void *util_make_layered_clear_geometry_shader(struct pipe_context *pipe)
+    return pipe->create_gs_state(pipe, &state);
+ }
+ 
++static enum tgsi_interpolate_mode
++blitter_texcoord_interpolate(bool use_persp, bool use_txf_fragcoord)
++{
++   return use_txf_fragcoord ? TGSI_INTERPOLATE_CONSTANT :
++                              (use_persp ? TGSI_INTERPOLATE_PERSPECTIVE :
++                                           TGSI_INTERPOLATE_LINEAR);
++}
++
+ static void
+ ureg_load_tex(struct ureg_program *ureg, struct ureg_dst out,
+               struct ureg_src coord, struct ureg_src sampler,
+               enum tgsi_texture_type tex_target,
+-              bool load_level_zero, bool use_txf)
++              bool load_level_zero, bool use_txf, bool use_txf_fragcoord,
++              bool fragcoord_is_sysval)
+ {
+    if (use_txf) {
+       struct ureg_dst temp = ureg_DECL_temporary(ureg);
++      unsigned wrmask = tex_target == TGSI_TEXTURE_1D ||
++                        tex_target == TGSI_TEXTURE_1D_ARRAY ?
++                           TGSI_WRITEMASK_X :
++                        tex_target == TGSI_TEXTURE_3D ?
++                           TGSI_WRITEMASK_XYZ :
++                           TGSI_WRITEMASK_XY;
+ 
+       /* Nearest filtering floors and then converts to integer, and then
+        * applies clamp to edge as clamp(coord, 0, dim - 1).
+@@ -215,12 +231,67 @@ ureg_load_tex(struct ureg_program *ureg, struct ureg_dst out,
+        * with f2i will get optimized out in NIR where f2i has round-to-zero
+        * behaviour already.
+        */
+-      unsigned wrmask = tex_target == TGSI_TEXTURE_1D ||
+-                        tex_target == TGSI_TEXTURE_1D_ARRAY ? TGSI_WRITEMASK_X :
+-                        tex_target == TGSI_TEXTURE_3D ? TGSI_WRITEMASK_XYZ :
+-                                                        TGSI_WRITEMASK_XY;
++      if (use_txf_fragcoord) {
++         struct ureg_src fragcoord = fragcoord_is_sysval ?
++            ureg_DECL_system_value(ureg, TGSI_SEMANTIC_POSITION, 0) :
++            ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_POSITION, 0,
++                               TGSI_INTERPOLATE_LINEAR);
++         struct ureg_dst scale = ureg_DECL_temporary(ureg);
++         unsigned xy_mask = wrmask & TGSI_WRITEMASK_XY;
++         unsigned layer_mask = 0;
++
++         assert(tex_target == TGSI_TEXTURE_1D ||
++                tex_target == TGSI_TEXTURE_2D ||
++                tex_target == TGSI_TEXTURE_RECT ||
++                tex_target == TGSI_TEXTURE_1D_ARRAY ||
++                tex_target == TGSI_TEXTURE_2D_ARRAY ||
++                tex_target == TGSI_TEXTURE_3D);
++
++         /* src = floor(pos) * scale + offset'
++          *
++          * floor() makes this independent of the driver's fragment position
++          * convention: it yields the integer pixel index whether pixel
++          * centers are at integers or half-integers. The caller biases the
++          * offset by 0.5 * scale to address the source pixel center.
++          *
++          * The flat attribute carries
++          * (see blitter_draw_tex):
++          *   x = scale_x (TXF blits are unscaled, so scale is exactly +-1)
++          *   y = scale_y * (layer + 0.25): the sign is scale_y, the
++          *       truncated magnitude is the layer (or 3D slice)
++          *   zw = the biased offsets
++          */
++         ureg_MOV(ureg, ureg_writemask(scale, TGSI_WRITEMASK_X),
++                  ureg_scalar(coord, TGSI_SWIZZLE_X));
++         ureg_SSG(ureg, ureg_writemask(scale, TGSI_WRITEMASK_Y),
++                  ureg_scalar(coord, TGSI_SWIZZLE_Y));
++
++         ureg_FLR(ureg, ureg_writemask(temp, xy_mask), fragcoord);
++         ureg_MAD(ureg, ureg_writemask(temp, xy_mask), ureg_src(temp),
++                  ureg_src(scale),
++                  ureg_swizzle(coord, TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W,
++                               TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W));
++
++         if (tex_target == TGSI_TEXTURE_1D_ARRAY)
++            layer_mask = TGSI_WRITEMASK_Y;
++         else if (tex_target == TGSI_TEXTURE_2D_ARRAY ||
++                  tex_target == TGSI_TEXTURE_3D)
++            layer_mask = TGSI_WRITEMASK_Z;
++
++         if (layer_mask) {
++            ureg_MOV(ureg, ureg_writemask(temp, layer_mask),
++                     ureg_abs(ureg_scalar(coord, TGSI_SWIZZLE_Y)));
++         }
++
++         /* Zero the unused channels: TXF reads .w as the LOD. */
++         ureg_MOV(ureg, ureg_writemask(temp,
++                  TGSI_WRITEMASK_XYZW & ~(wrmask | layer_mask)),
++                  ureg_imm1f(ureg, 0));
++         ureg_release_temporary(ureg, scale);
++      } else {
++         ureg_MOV(ureg, temp, coord);
++      }
+ 
+-      ureg_MOV(ureg, temp, coord);
+       ureg_TRUNC(ureg, ureg_writemask(temp, wrmask), ureg_src(temp));
+       ureg_F2I(ureg, temp, ureg_src(temp));
+ 
+@@ -252,6 +323,7 @@ util_make_fragment_tex_shader(struct pipe_context *pipe,
+                               enum tgsi_return_type dtype,
+                               bool load_level_zero,
+                               bool use_txf,
++                              bool use_txf_fragcoord,
+                               bool use_persp)
+ {
+    struct ureg_program *ureg;
+@@ -270,12 +342,11 @@ util_make_fragment_tex_shader(struct pipe_context *pipe,
+ 
+    ureg_DECL_sampler_view(ureg, 0, tex_target, stype, stype, stype, stype);
+ 
+-   tex = ureg_DECL_fs_input( ureg, 
+-                             TGSI_SEMANTIC_GENERIC, 0,
+-                             use_persp ? TGSI_INTERPOLATE_PERSPECTIVE :
+-                                         TGSI_INTERPOLATE_LINEAR );
++   tex = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_GENERIC, 0,
++                            blitter_texcoord_interpolate(use_persp,
++                                                         use_txf_fragcoord));
+ 
+-   out = ureg_DECL_output( ureg, 
++   out = ureg_DECL_output( ureg,
+                            TGSI_SEMANTIC_COLOR,
+                            0 );
+ 
+@@ -286,8 +357,9 @@ util_make_fragment_tex_shader(struct pipe_context *pipe,
+                ureg_writemask(temp, TGSI_WRITEMASK_XYZW),
+                tex_target, tex, sampler);
+    else
+-      ureg_load_tex(ureg, ureg_writemask(temp, TGSI_WRITEMASK_XYZW), tex, sampler,
+-                    tex_target, load_level_zero, use_txf);
++      ureg_load_tex(ureg, ureg_writemask(temp, TGSI_WRITEMASK_XYZW), tex,
++                    sampler, tex_target, load_level_zero, use_txf, use_txf_fragcoord,
++                    pipe->screen->caps.fs_position_is_sysval);
+ 
+    if (stype != dtype) {
+       if (stype == TGSI_RETURN_TYPE_SINT) {
+@@ -316,7 +388,7 @@ util_make_fragment_tex_shader(struct pipe_context *pipe,
+ void *
+ util_make_fs_blit_zs(struct pipe_context *pipe, unsigned zs_mask,
+                      enum tgsi_texture_type tex_target,
+-                     bool load_level_zero, bool use_txf, bool use_persp)
++                     bool load_level_zero, bool use_txf, bool use_txf_fragcoord, bool use_persp)
+ {
+    struct ureg_program *ureg;
+    struct ureg_src depth_sampler, stencil_sampler, coord;
+@@ -327,8 +399,8 @@ util_make_fs_blit_zs(struct pipe_context *pipe, unsigned zs_mask,
+       return NULL;
+ 
+    coord = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_GENERIC, 0,
+-                              use_persp ? TGSI_INTERPOLATE_PERSPECTIVE :
+-                                          TGSI_INTERPOLATE_LINEAR );
++                              blitter_texcoord_interpolate(use_persp,
++                                                           use_txf_fragcoord));
+    tmp = ureg_DECL_temporary(ureg);
+ 
+    if (zs_mask & PIPE_MASK_Z) {
+@@ -340,7 +412,8 @@ util_make_fs_blit_zs(struct pipe_context *pipe, unsigned zs_mask,
+                              TGSI_RETURN_TYPE_FLOAT);
+ 
+       ureg_load_tex(ureg, ureg_writemask(tmp, TGSI_WRITEMASK_X), coord,
+-                    depth_sampler, tex_target, load_level_zero, use_txf);
++                    depth_sampler, tex_target, load_level_zero, use_txf, use_txf_fragcoord,
++                    pipe->screen->caps.fs_position_is_sysval);
+ 
+       depth = ureg_DECL_output(ureg, TGSI_SEMANTIC_POSITION, 0);
+       ureg_MOV(ureg, ureg_writemask(depth, TGSI_WRITEMASK_Z),
+@@ -356,7 +429,8 @@ util_make_fs_blit_zs(struct pipe_context *pipe, unsigned zs_mask,
+                              TGSI_RETURN_TYPE_UINT);
+ 
+       ureg_load_tex(ureg, ureg_writemask(tmp, TGSI_WRITEMASK_X), coord,
+-                    stencil_sampler, tex_target, load_level_zero, use_txf);
++                    stencil_sampler, tex_target, load_level_zero, use_txf, use_txf_fragcoord,
++                    pipe->screen->caps.fs_position_is_sysval);
+ 
+       stencil = ureg_DECL_output(ureg, TGSI_SEMANTIC_STENCIL, 0);
+       ureg_MOV(ureg, ureg_writemask(stencil, TGSI_WRITEMASK_Y),
+@@ -1032,7 +1106,8 @@ util_make_fs_pack_color_zs(struct pipe_context *pipe,
+ 
+       depth = ureg_DECL_temporary(ureg);
+       depth_x = ureg_writemask(depth, TGSI_WRITEMASK_X);
+-      ureg_load_tex(ureg, depth_x, coord, depth_sampler, tex_target, true, true);
++      ureg_load_tex(ureg, depth_x, coord, depth_sampler, tex_target,
++                    true, true, false, false);
+ 
+       /* Pack to Z24. */
+       if (is_z24) {
+@@ -1061,8 +1136,8 @@ util_make_fs_pack_color_zs(struct pipe_context *pipe,
+                                 TGSI_RETURN_TYPE_UINT);
+ 
+          stencil = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_X);
+-         ureg_load_tex(ureg, stencil, coord, stencil_sampler, tex_target,
+-                       true, true);
++         ureg_load_tex(ureg, stencil, coord, stencil_sampler,
++                       tex_target, true, true, false, false);
+ 
+          /* Pack stencil into depth. */
+          if (is_z24) {
+@@ -1092,7 +1167,8 @@ util_make_fs_pack_color_zs(struct pipe_context *pipe,
+                              TGSI_RETURN_TYPE_UINT);
+ 
+       color = ureg_DECL_temporary(ureg);
+-      ureg_load_tex(ureg, color, coord, color_sampler, tex_target, true, true);
++      ureg_load_tex(ureg, color, coord, color_sampler, tex_target,
++                    true, true, false, false);
+ 
+       depth = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_X);
+       stencil = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_X);
+diff --git a/src/gallium/auxiliary/util/u_simple_shaders.h b/src/gallium/auxiliary/util/u_simple_shaders.h
+index 7cf9b85..952defa 100644
+--- a/src/gallium/auxiliary/util/u_simple_shaders.h
++++ b/src/gallium/auxiliary/util/u_simple_shaders.h
+@@ -75,12 +75,13 @@ util_make_fragment_tex_shader(struct pipe_context *pipe,
+                               enum tgsi_return_type dtype,
+                               bool load_level_zero,
+                               bool use_txf,
++                              bool use_txf_fragcoord,
+                               bool use_persp);
+ 
+ extern void *
+ util_make_fs_blit_zs(struct pipe_context *pipe, unsigned zs_mask,
+                      enum tgsi_texture_type tex_target,
+-                     bool load_level_zero, bool use_txf, bool use_persp);
++                     bool load_level_zero, bool use_txf, bool use_txf_fragcoord, bool use_persp);
+ 
+ extern void *
+ util_make_fragment_passthrough_shader(struct pipe_context *pipe,
+diff --git a/src/gallium/auxiliary/util/u_tests.c b/src/gallium/auxiliary/util/u_tests.c
+index c2621e0..bb28e2d 100644
+--- a/src/gallium/auxiliary/util/u_tests.c
++++ b/src/gallium/auxiliary/util/u_tests.c
+@@ -401,7 +401,7 @@ null_sampler_view(struct pipe_context *ctx, unsigned tgsi_tex_target)
+    fs = util_make_fragment_tex_shader(ctx, tgsi_tex_target,
+                                       TGSI_RETURN_TYPE_FLOAT,
+                                       TGSI_RETURN_TYPE_FLOAT,
+-                                      false, false, false);
++                                      false, false, false, false);
+    cso_set_fragment_shader_handle(cso, fs);
+ 
+    /* Vertex shader. */
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+index e5dd965..8bbd12a 100644
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -242,14 +242,15 @@ panfrost_set_shader_images(struct pipe_context *pctx,
+    struct panfrost_context *ctx = pan_context(pctx);
+    ctx->dirty_shader[shader] |= PAN_DIRTY_STAGE_IMAGE;
+ 
+-   /* Unbind start_slot...start_slot+count */
++   /* Unbind start_slot...start_slot+count+unbind_num_trailing_slots */
+    if (!iviews) {
+       for (int i = start_slot;
+            i < start_slot + count + unbind_num_trailing_slots; i++) {
+          pipe_resource_reference(&ctx->images[shader][i].resource, NULL);
+       }
+ 
+-      ctx->image_mask[shader] &= ~(BITFIELD64_MASK(count) << start_slot);
++      ctx->image_mask[shader] &=
++         ~BITFIELD64_RANGE(start_slot, count + unbind_num_trailing_slots);
+       return;
+    }
+ 
+@@ -1107,6 +1108,15 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
+ 
+    assert(ctx->blitter);
+ 
++   /* Use the exact gl_FragCoord path for TXF blit coordinates: the varying
++    * unit's perspective reciprocal has only ~2^-10 relative precision,
++    * which shifts wide unscaled blits by whole texels. gl_FragCoord comes
++    * from the exact integer pixel index on Bifrost+; on Midgard the
++    * position input is itself a varying, so it is not known to be exact
++    * there. Keep this in sync with Panfrost transfer-mode enablement.
++    */
++   ctx->blitter->use_txf_fragcoord = dev->arch >= 6;
++
+    /* Prepare for render! */
+ 
+    /* By default mask everything on */
+diff --git a/src/gallium/drivers/panfrost/pan_screen.c b/src/gallium/drivers/panfrost/pan_screen.c
+index 992bfaa..e9df82a 100644
+--- a/src/gallium/drivers/panfrost/pan_screen.c
++++ b/src/gallium/drivers/panfrost/pan_screen.c
+@@ -841,7 +841,14 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
+ 
+    caps->max_vertex_element_src_offset = 0xffff;
+ 
+-   caps->texture_transfer_modes = 0;
++   /* Blit-based transfers need the bit-exact gl_FragCoord TXF path in
++    * u_blitter (see panfrost_create_context): the varying interpolator's
++    * ~2^-10 relative error shifts wide unscaled blits by whole texels.
++    * gl_FragCoord is only known exact on Bifrost+, so keep blit transfers
++    * off on Midgard.
++    */
++   caps->texture_transfer_modes =
++      dev->arch >= 6 ? PIPE_TEXTURE_TRANSFER_BLIT : 0;
+ 
+    caps->endianness = PIPE_ENDIAN_NATIVE;
+ 
+diff --git a/src/mesa/state_tracker/st_cb_texture.c b/src/mesa/state_tracker/st_cb_texture.c
+index c36dead..7e0e90d 100644
+--- a/src/mesa/state_tracker/st_cb_texture.c
++++ b/src/mesa/state_tracker/st_cb_texture.c
+@@ -2428,9 +2428,11 @@ st_TexImage(struct gl_context * ctx, GLuint dims,
+       return;
+    }
+ 
+-   st_TexSubImage(ctx, dims, texImage, 0, 0, 0,
+-                  texImage->Width, texImage->Height, texImage->Depth,
+-                  format, type, pixels, unpack);
++   if (pixels || unpack->BufferObj) {
++      st_TexSubImage(ctx, dims, texImage, 0, 0, 0,
++                     texImage->Width, texImage->Height, texImage->Depth,
++                     format, type, pixels, unpack);
++   }
+ }
+ 
+ static bool

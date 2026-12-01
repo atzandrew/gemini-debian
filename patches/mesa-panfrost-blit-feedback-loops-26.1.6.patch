@@ -1,0 +1,131 @@
+panfrost: legalize blit feedback loops instead of flushing all batches
+
+Backport to 26.1.6 of upstream 4fd93a00 ("panfrost: Legalize blit feedback
+loops", MR !40124): panfrost_blit flushed all batches before and after every
+blit (a workaround for the pipe_surface de-pointerization regression); flush
+only for src == dst blits, with upstream's v9 depth/stencil post-flush.
+26.1.6 has no panfrost draw_rectangle hook (added upstream with the
+fullscreen-draw infrastructure): a minimal hook does upstream's fallback
+path (fresh batch on a feedback loop, util_blitter_draw_rectangle, v9 flush).
+
+Why (Astro): Firefox's WebRender copies each glyph upload with one blit:
+10 rotating text lines did ~400 full flushes per frame (4.6 fps); with this,
+0 blit flushes, 50.8 fps (100 lines: 0.7 -> 17.3 fps).
+---
+diff --git a/src/gallium/drivers/panfrost/pan_blit.c b/src/gallium/drivers/panfrost/pan_blit.c
+index 3ec8933..d0e8eb6 100644
+--- a/src/gallium/drivers/panfrost/pan_blit.c
++++ b/src/gallium/drivers/panfrost/pan_blit.c
+@@ -59,6 +59,44 @@ panfrost_blitter_save(struct panfrost_context *ctx,
+    }
+ }
+ 
++/* Backport of upstream 4fd93a00 ("panfrost: Legalize blit feedback loops",
++ * MR !40124): flush only for src == dst blits instead of flushing all
++ * batches around every blit. */
++
++/* XXX Depth/Stencil blits on v9 need that. Not sure why :( (upstream) */
++static inline void
++panfrost_post_blit_loop_flush_v9(struct panfrost_context *ctx)
++{
++   if (ctx->has_blit_loop && pan_device(ctx->base.screen)->arch == 9)
++      panfrost_flush_all_batches(ctx, "Post-blit feedback loop flush");
++}
++
++/* u_blitter allows src == dst for disjoint texel sets without any texture
++ * barrier enforcement. Mali tile-based architecture can't guarantee that a
++ * read from the dst texture will fetch up-to-date values since it depends
++ * on the tile processing order. Request a fresh batch to ensure any writes
++ * to the resource are flushed. Doing so in this callback ensures that the
++ * framebuffer state is set for the current blit. (upstream)
++ */
++void
++panfrost_blitter_draw_rectangle(struct blitter_context *blitter,
++                                void *vertex_elements_cso,
++                                blitter_get_vs_func get_vs,
++                                int x1, int y1, int x2, int y2,
++                                float depth, unsigned num_instances,
++                                enum blitter_attrib_type type,
++                                const struct blitter_attrib *attrib)
++{
++   struct panfrost_context *ctx = pan_context(blitter->pipe);
++
++   if (ctx->has_blit_loop)
++      panfrost_get_fresh_batch_for_fbo(ctx, "Blit feedback loop flush");
++
++   util_blitter_draw_rectangle(blitter, vertex_elements_cso, get_vs, x1, y1,
++                               x2, y2, depth, num_instances, type, attrib);
++   panfrost_post_blit_loop_flush_v9(ctx);
++}
++
+ void
+ panfrost_blit_no_afbc_legalization(struct pipe_context *pipe,
+                                    const struct pipe_blit_info *info)
+@@ -70,7 +108,9 @@ panfrost_blit_no_afbc_legalization(struct pipe_context *pipe,
+    panfrost_blitter_save(ctx, info->render_condition_enable
+                                  ? PAN_RENDER_BLIT_COND
+                                  : PAN_RENDER_BLIT);
++   ctx->has_blit_loop = info->src.resource == info->dst.resource;
+    util_blitter_blit(ctx->blitter, info, NULL);
++   ctx->has_blit_loop = false;
+ }
+ 
+ void
+@@ -95,7 +135,5 @@ panfrost_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
+    enum pipe_format dst_view_format = util_format_linear(info->dst.format);
+    pan_legalize_format(ctx, dst, dst_view_format, true, false);
+ 
+-   panfrost_flush_all_batches(ctx, "Blit");
+    panfrost_blit_no_afbc_legalization(pipe, info);
+-   panfrost_flush_all_batches(ctx, "Blit");
+ }
+diff --git a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+index 8bbd12a..c312743 100644
+--- a/src/gallium/drivers/panfrost/pan_context.c
++++ b/src/gallium/drivers/panfrost/pan_context.c
+@@ -1102,6 +1102,7 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
+    }
+ 
+    ctx->blitter = util_blitter_create(gallium);
++   ctx->blitter->draw_rectangle = panfrost_blitter_draw_rectangle;
+ 
+    ctx->writers = _mesa_hash_table_create(gallium, _mesa_hash_pointer,
+                                           _mesa_key_pointer_equal);
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index 6cf7598..c92b047 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -192,6 +192,7 @@ struct panfrost_context {
+    } texture_buffer[MESA_SHADER_STAGES];
+ 
+    struct blitter_context *blitter;
++   bool has_blit_loop;
+ 
+    struct pan_mod_convert_shaders mod_convert_shaders;
+ 
+diff --git a/src/gallium/drivers/panfrost/pan_resource.h b/src/gallium/drivers/panfrost/pan_resource.h
+index 5220b5a..16321c6 100644
+--- a/src/gallium/drivers/panfrost/pan_resource.h
++++ b/src/gallium/drivers/panfrost/pan_resource.h
+@@ -6,6 +6,7 @@
+ #ifndef PAN_RESOURCE_H
+ #define PAN_RESOURCE_H
+ 
++#include "util/u_blitter.h"
+ #include "drm-uapi/drm.h"
+ #include "util/u_range.h"
+ #include "pan_minmax_cache.h"
+@@ -173,6 +174,13 @@ enum {
+ void panfrost_blitter_save(struct panfrost_context *ctx,
+                            const enum panfrost_blitter_op blitter_op);
+ 
++void panfrost_blitter_draw_rectangle(struct blitter_context *blitter,
++                                     void *vertex_elements_cso,
++                                     blitter_get_vs_func get_vs,
++                                     int x1, int y1, int x2, int y2,
++                                     float depth, unsigned num_instances,
++                                     enum blitter_attrib_type type,
++                                     const struct blitter_attrib *attrib);
+ void panfrost_blit(struct pipe_context *pipe,
+                    const struct pipe_blit_info *info);
+ 
