@@ -1,4 +1,6 @@
 // Astro Slide: WebRender on Panfrost (astro-linux618 docs/firefox-perf.md).
+// Mozilla Firefox reads /usr/lib/firefox/defaults/pref/*.js (was
+// /etc/firefox-esr with Debian's ESR until 2026-12-01).
 // WebRender gives every "Mali*" renderer the ARM-driver workarounds, which
 // includes Panfrost ("Mali-G57 MC4 (Panfrost)"): batched texture uploads,
 // copied to the texture cache with one glBlitFramebuffer each. Panfrost

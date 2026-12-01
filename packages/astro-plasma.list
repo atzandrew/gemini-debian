@@ -21,3 +21,7 @@ alsa-utils
 gstreamer1.0-plugins-bad
 gstreamer1.0-libav
 gstreamer1.0-tools
+# browser: current Firefox from Mozilla's repository
+# (overlay-astro/etc/apt/sources.list.d/mozilla.sources), as the Cosmo;
+# Debian's ESR lacks the canvas fixes (astro-linux618 docs/firefox-perf.md)
+firefox
