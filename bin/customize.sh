@@ -325,6 +325,8 @@ if [ "$DEVICE" = cosmo ]; then
     in_chroot dpkg-query -W -f '${Version}' firefox 2>/dev/null | grep -qv esr || { echo "!! firefox (Mozilla repository) missing"; exit 1; }
     ! in_chroot dpkg -s firefox-esr >/dev/null 2>&1 || { echo "!! firefox-esr got installed"; exit 1; }
     [ -f "$R/usr/lib/firefox/defaults/pref/cosmo-webrender.js" ] || { echo "!! Firefox pref cosmo-webrender.js missing (Mozilla Firefox reads /usr/lib/firefox/defaults/pref)"; exit 1; }
+    # Full font hinting by default (Firefox glyph rasterization, overlay-cosmo/etc/fonts).
+    [ "$(in_chroot fc-match -f '%{hintstyle}' sans-serif)" = 3 ] || { echo "!! default font hintstyle is not full"; exit 1; }
     # Mesa from trixie-backports (etc/apt/preferences.d/mesa-backports).
     in_chroot dpkg-query -W -f '${Version}' mesa-libgallium | grep -q '~bpo13' || { echo "!! Mesa is not the trixie-backports build"; exit 1; }
     mesa_built_check
