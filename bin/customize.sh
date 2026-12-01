@@ -121,10 +121,17 @@ if [ "$DEVICE" = gemini ] && compgen -G "/work/out/mesa/*.deb" >/dev/null; then
     rm -rf "$R/tmp/gemini-mesa"
 fi
 
-# ---- Astro Mesa (present after bin/build-mesa-astro.sh) -----------------
-# trixie-backports Mesa + the panfrost transcendental-branch patch, held.
-if [ "$DEVICE" = astro ] && compgen -G "/work/out/mesa-astro/*.deb" >/dev/null; then
-    echo "    customize: Astro Mesa ($(ls /work/out/mesa-astro/*.deb | wc -l) debs built)"
+# Astro/Cosmo: the built Mesa (out/mesa-astro) is the installed one.
+mesa_built_check() {
+    compgen -G "/work/out/mesa-astro/mesa-libgallium_*.deb" >/dev/null || return 0
+    local want; want=$(dpkg-deb -f /work/out/mesa-astro/mesa-libgallium_*.deb Version)
+    [ "$(in_chroot dpkg-query -W -f '${Version}' mesa-libgallium)" = "$want" ] || { echo "!! Mesa $want built but not installed"; exit 1; }
+}
+
+# ---- Astro/Cosmo Mesa (present after bin/build-mesa-astro.sh) -----------
+# trixie-backports Mesa + the gemini-debian panfrost patches (+astro5), held.
+if { [ "$DEVICE" = astro ] || [ "$DEVICE" = cosmo ]; } && compgen -G "/work/out/mesa-astro/*.deb" >/dev/null; then
+    echo "    customize: $DEVICE Mesa ($(ls /work/out/mesa-astro/*.deb | wc -l) debs built)"
     mkdir -p "$R/tmp/astro-mesa"
     cp /work/out/mesa-astro/*.deb /work/bin/mesa-upgrade.sh "$R/tmp/astro-mesa/"
     in_chroot bash /tmp/astro-mesa/mesa-upgrade.sh /tmp/astro-mesa
@@ -317,8 +324,10 @@ if [ "$DEVICE" = cosmo ]; then
     [ "$(readlink "$R/etc/systemd/system/smartmontools.service")" = /dev/null ] || { echo "!! smartmontools not masked (eMMC has no SMART)"; exit 1; }
     in_chroot dpkg-query -W -f '${Version}' firefox 2>/dev/null | grep -qv esr || { echo "!! firefox (Mozilla repository) missing"; exit 1; }
     ! in_chroot dpkg -s firefox-esr >/dev/null 2>&1 || { echo "!! firefox-esr got installed"; exit 1; }
+    [ -f "$R/usr/lib/firefox/defaults/pref/cosmo-webrender.js" ] || { echo "!! Firefox pref cosmo-webrender.js missing (Mozilla Firefox reads /usr/lib/firefox/defaults/pref)"; exit 1; }
     # Mesa from trixie-backports (etc/apt/preferences.d/mesa-backports).
     in_chroot dpkg-query -W -f '${Version}' mesa-libgallium | grep -q '~bpo13' || { echo "!! Mesa is not the trixie-backports build"; exit 1; }
+    mesa_built_check
     # PipeWire from trixie-backports (etc/apt/preferences.d/pipewire-backports).
     in_chroot dpkg-query -W -f '${Version}' pipewire | grep -q '~bpo13' || { echo "!! PipeWire is not the trixie-backports build"; exit 1; }
     in_chroot dpkg -s alsa-ucm-conf >/dev/null 2>&1 || { echo "!! alsa-ucm-conf missing (speaker at -10 dB without the Cosmo UCM profile)"; exit 1; }
@@ -393,9 +402,7 @@ if [ "$DEVICE" = astro ]; then
     grep -qx "DisplayServer=wayland" "$R/etc/sddm.conf.d/astro.conf" || { echo "!! SDDM greeter is not Wayland"; exit 1; }
     # Mesa from trixie-backports, as the Cosmo (etc/apt/preferences.d/mesa-backports).
     in_chroot dpkg-query -W -f '${Version}' mesa-libgallium | grep -q '~bpo13' || { echo "!! Mesa is not the trixie-backports build"; exit 1; }
-    if compgen -G "/work/out/mesa-astro/*.deb" >/dev/null; then
-        in_chroot dpkg-query -W -f '${Version}' mesa-libgallium | grep -q '+astro1' || { echo "!! Astro Mesa built but not installed"; exit 1; }
-    fi
+    mesa_built_check
     grep -qx "mediatek-cpufreq" "$R/etc/modules-load.d/astro-cpufreq.conf" || { echo "!! CPU DVFS module not loaded at boot"; exit 1; }
     grep -qx "export KWIN_COMPOSE=O2ES" "$R/etc/xdg/plasma-workspace/env/astro.sh" || { echo "!! KWin not set to OpenGL ES (GL error flood on desktop GL)"; exit 1; }
     grep -q "^CompositorCommand=env KWIN_COMPOSE=O2ES" "$R/etc/sddm.conf.d/astro.conf" || { echo "!! SDDM greeter KWin not on OpenGL ES"; exit 1; }

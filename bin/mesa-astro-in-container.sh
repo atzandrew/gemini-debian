@@ -3,7 +3,7 @@
 set -euo pipefail
 source /work/config.env
 export DEBIAN_FRONTEND=noninteractive
-PATCH=/work/build/mesa-astro/astro-panfrost.patch
+P=/work/build/mesa-astro   # patches + series, from bin/build-mesa-astro.sh
 OUT=/work/out/mesa-astro.new
 WANT=26.1.6-1~bpo13+1
 
@@ -26,17 +26,24 @@ VER=$(dpkg-parsechangelog -S Version)
 echo "    Debian mesa: $VER"
 [ "$VER" = "$WANT" ] || { echo "!! patch is for $WANT, got $VER"; exit 1; }
 
-echo "    checking the patch applies"
-patch -p1 --dry-run < "$PATCH" || { echo "!! patch does not apply to $VER"; exit 1; }
-cp "$PATCH" debian/patches/astro-panfrost-keep-transcendental-branches.patch
-echo astro-panfrost-keep-transcendental-branches.patch >> debian/patches/series
+echo "    checking the patches apply, in order"
+while read -r f; do
+    patch -p1 -s --dry-run < "$P/$f" >/dev/null || { echo "!! $f does not apply to $VER (after the ones before it)"; exit 1; }
+    patch -p1 -s < "$P/$f"
+done < "$P/series"
+tac "$P/series" | while read -r f; do patch -p1 -s -R < "$P/$f"; done
+# dpkg-source applies them from debian/patches/series
+while read -r f; do
+    cp "$P/$f" debian/patches/
+    echo "$f" >> debian/patches/series
+done < "$P/series"
 
-NEW="${VER}+astro1"
+NEW="${VER}+astro5"
 {
   printf 'mesa (%s) %s-backports; urgency=medium\n\n' "$NEW" "$DEBIAN_SUITE"
-  printf '  * Astro Slide (Mali-G57): panfrost Bifrost/Valhall peephole-select keeps\n'
-  printf '    branches holding transcendentals (gemini-debian patches/\n'
-  printf '    mesa-panfrost-keep-transcendental-branches-26.1.6.patch).\n\n'
+  printf '  * gemini-debian panfrost patches (Astro Slide Mali-G57, Cosmo Mali-G72):\n'
+  while read -r f; do printf '    - %s\n' "$f"; done < "$P/series"
+  printf '    (gemini-debian patches/, see bin/build-mesa-astro.sh)\n\n'
   printf ' -- gemini-debian <root@gemini>  %s\n\n' "$(date -R)"
   cat debian/changelog
 } > /tmp/changelog && mv /tmp/changelog debian/changelog
