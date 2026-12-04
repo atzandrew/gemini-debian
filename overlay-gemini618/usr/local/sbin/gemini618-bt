@@ -1,0 +1,59 @@
+#!/bin/bash
+# gemini618-bt — bring up the Gemini's internal Bluetooth (MT6797 CONSYS) -> hci0
+# on the gemini-linux618 kernel.
+#
+# Runs after gemini618-wifi, which loads the WMT core. Loads hci_stp, then
+# sets the unit's BD address from its factory Bluetooth record in the "nvram"
+# partition (offset 0x40000: BD address in display order, then the radio /
+# sleep / TX-power fields of the stock MediaTek BT NVRAM record; read-only).
+# Without it the controller reports its eFUSE default address.
+# The address is kept by the kernel and re-sent to the chip at each power-on.
+set -u
+NVOFF=$((0x40000))
+say() { echo "gemini618-bt: $*"; }
+part() { # GPT name -> device
+    local i
+    for i in $(seq 1 10); do
+        [ -e "/dev/disk/by-partlabel/$1" ] && { readlink -f "/dev/disk/by-partlabel/$1"; return 0; }
+        sleep 1
+    done
+    return 1
+}
+# btmgmt (BlueZ 5.82) hangs when stdin is not a terminal, as under systemd;
+# run it on a pseudo-terminal.
+bm() { timeout 5 script -qec "btmgmt --index 0 $*" /dev/null </dev/null; }
+
+modprobe hci_stp || { say "modprobe hci_stp failed"; exit 1; }
+for i in $(seq 1 20); do [ -e /sys/class/bluetooth/hci0 ] && break; sleep 0.5; done
+[ -e /sys/class/bluetooth/hci0 ] || { say "no hci0 after modprobe"; exit 1; }
+
+a=""
+if n=$(part nvram); then
+    a=$(dd if="$n" bs=1 skip=$NVOFF count=6 status=none | od -An -tx1 | tr -d ' \n' | sed 's/../&:/g; s/:$//' | tr a-f A-F)
+fi
+if [ ${#a} -eq 17 ]; then
+    case "$a" in
+        00:00:00:00:00:00|FF:FF:FF:FF:FF:FF) say "WARNING: blank factory BD address (chip default)"; exit 0 ;;
+    esac
+    # The kernel opens hci0 for setup on register. While that open is
+    # running (and until its automatic power-off) mgmt reports hci0 off and
+    # accepts the address, but the chip is never re-initialised, so it
+    # keeps the default. Give the setup open time to finish (up to 5 s;
+    # the kernel hides UP while its power-off is pending, so this usually
+    # runs the full 5 s), then close hci0 (bluetoothd is not running yet);
+    # the next open sends the address.
+    for i in $(seq 1 20); do
+        hciconfig hci0 | grep -q 'UP RUNNING' && break; sleep 0.25
+    done
+    hciconfig hci0 down
+    for i in $(seq 1 20); do
+        if bm public-addr "$a" 2>&1 | grep -q 'Set Public Address complete'; then
+            say "BD address $a"; exit 0
+        fi
+        sleep 0.5
+    done
+    say "WARNING: could not set BD address $a (chip default)"
+else
+    say "WARNING: no factory Bluetooth record (chip default address)"
+fi
+exit 0

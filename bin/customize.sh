@@ -302,7 +302,7 @@ if [ "$DEVICE" = gemini618 ]; then
     in_chroot systemctl is-enabled sshd-keygen.service >/dev/null 2>&1 || { echo "!! sshd-keygen.service not enabled"; exit 1; }
     # Boot confirmation must not depend on SSH/network.
     ! grep -qiE '^(After|Wants|Requires|BindsTo)=.*(ssh|network)' "$R/etc/systemd/system/gemini618-boot-ok.service" || { echo "!! gemini618-boot-ok depends on SSH/network"; exit 1; }
-    for u in ssh.service NetworkManager.service gemini618-boot-ok.service gemini618-usb-dhcp.service gemini-growfs.service gemini618-wifi.service; do
+    for u in ssh.service NetworkManager.service gemini618-boot-ok.service gemini618-usb-dhcp.service gemini-growfs.service gemini618-wifi.service gemini618-bt.service; do
         in_chroot systemctl is-enabled "$u" >/dev/null 2>&1 || { echo "!! $u not enabled"; exit 1; }
     done
     # Rule 5 failsafes after the handoff (gemini-linux618 AGENTS.md).
@@ -321,6 +321,8 @@ if [ "$DEVICE" = gemini618 ]; then
     # Wi-Fi bring-up runs inside the boot tripwire (crash -> rescue, no loop).
     grep -qx "Before=gemini618-boot-ok.service" "$R/etc/systemd/system/gemini618-wifi.service" || { echo "!! gemini618-wifi not ordered before boot-ok"; exit 1; }
     [ -x "$R/usr/local/sbin/gemini618-wifi" ] || { echo "!! gemini618-wifi not executable"; exit 1; }
+    grep -q "^Before=.*gemini618-boot-ok.service" "$R/etc/systemd/system/gemini618-bt.service" || { echo "!! gemini618-bt not ordered before boot-ok"; exit 1; }
+    [ -x "$R/usr/local/sbin/gemini618-bt" ] || { echo "!! gemini618-bt not executable"; exit 1; }
     [ "$(readlink "$R/etc/alternatives/regulatory.db")" = /lib/firmware/regulatory.db-upstream ] || { echo "!! regulatory.db is not the upstream-signed copy"; exit 1; }
     [ -f "$R/usr/share/X11/xkb/symbols/gemini" ] || { echo "!! gemini xkb symbols missing"; exit 1; }
     grep -qx "XKBLAYOUT=\"gemini\"" "$R/etc/default/keyboard" || { echo "!! keyboard layout is not gemini"; exit 1; }
