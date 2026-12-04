@@ -15,3 +15,14 @@ overlay-cosmo/etc/console-setup/remap.inc
 # (Rotated90 to match fbcon=rotate:3, scale 2.25, blur off).
 overlay/etc/skel/.config/kwinrc
 overlay/etc/skel/.config/kwinoutputconfig.json
+# Gemini wallpapers as the default desktop and lock screen wallpaper
+# (packages from Wallpapers/, bin/build-rootfs.sh install_wallpapers).
+overlay/usr/share/plasma/shells/org.kde.plasma.desktop/contents/updates/gemini-wallpaper.js
+overlay/etc/xdg/kscreenlockerrc
+# Firefox from Mozilla's repository, as the Cosmo (bin/customize.sh also
+# installs these before the package installs).
+overlay-cosmo/etc/apt/keyrings/packages.mozilla.org.asc
+overlay-cosmo/etc/apt/sources.list.d/mozilla.sources
+overlay-cosmo/etc/apt/preferences.d/mozilla
+# Flathub remote for Discover (bin/customize.sh).
+overlay-cosmo/usr/share/gemini/flathub.flatpakrepo

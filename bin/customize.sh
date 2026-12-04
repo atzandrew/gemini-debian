@@ -46,6 +46,12 @@ if [ -n "$EXTRA" ]; then
             install -m 644 /work/overlay-cosmo/etc/apt/$d/* "$R/etc/apt/$d/"
         done
     fi
+    # Gemini 6.18: Mozilla's repository only (no backports pins).
+    if [ "$DEVICE" = gemini618 ]; then
+        install -D -m 644 /work/overlay-cosmo/etc/apt/keyrings/packages.mozilla.org.asc "$R/etc/apt/keyrings/packages.mozilla.org.asc"
+        install -D -m 644 /work/overlay-cosmo/etc/apt/sources.list.d/mozilla.sources "$R/etc/apt/sources.list.d/mozilla.sources"
+        install -D -m 644 /work/overlay-cosmo/etc/apt/preferences.d/mozilla "$R/etc/apt/preferences.d/mozilla"
+    fi
     # Astro: the same trixie-backports Mesa as the Cosmo (pin), and
     # Mozilla's repository (current Firefox, as the Cosmo).
     if [ "$DEVICE" = astro ]; then
@@ -140,7 +146,7 @@ fi
 
 # Cosmo: Flathub for Discover and the flatpak command (system-wide; the
 # .flatpakrepo file carries the key, so no network is needed here).
-if [ "$DEVICE" = cosmo ]; then
+if [ "$DEVICE" = cosmo ] || [ "$DEVICE" = gemini618 ]; then
     echo "    customize: Flathub remote"
     install -D -m 644 /work/overlay-cosmo/usr/share/gemini/flathub.flatpakrepo "$R/usr/share/gemini/flathub.flatpakrepo"
     in_chroot flatpak remote-add --system --if-not-exists flathub /usr/share/gemini/flathub.flatpakrepo
@@ -324,6 +330,9 @@ if [ "$DEVICE" = gemini618 ]; then
     done
     in_chroot systemctl is-enabled sddm.service >/dev/null 2>&1 || { echo "!! sddm.service not enabled"; exit 1; }
     [ -s "$R/var/lib/sddm/.config/kwinoutputconfig.json" ] || { echo "!! SDDM greeter output config (rotation) missing"; exit 1; }
+    [ -f "$R/usr/share/wallpapers/Gemini01/contents/images/2160x1080.png" ] || { echo "!! default wallpaper missing"; exit 1; }
+    in_chroot flatpak remotes --system | grep -q '^flathub' || { echo "!! Flathub remote missing"; exit 1; }
+    in_chroot dpkg-query -W -f '${Version}' firefox 2>/dev/null | grep -qv esr || { echo "!! firefox (Mozilla repository) missing"; exit 1; }
     for u in sleep.target suspend.target; do
         [ "$(readlink "$R/etc/systemd/system/$u")" = /dev/null ] || { echo "!! $u not masked (no sleep on 6.18 yet)"; exit 1; }
     done

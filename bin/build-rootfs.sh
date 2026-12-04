@@ -217,6 +217,7 @@ stage_gemini618() {
         install -D -m 644 "$f" "$F/${f#*/}"
     done < devices/gemini618.common
     cp -r overlay-gemini618/. "$F/"
+    install_wallpapers
     sed -i "s|@USB_ADDR@|$USB_ADDR|g" "$F/etc/NetworkManager/system-connections/usb0.nmconnection"
     install -D -m 644 "$STAGE/build-info" "$F/etc/gemini/build-info"
     rm -rf "$STAGE/firstboot" && mkdir -p "$STAGE/firstboot"

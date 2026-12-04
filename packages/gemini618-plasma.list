@@ -17,3 +17,29 @@ xdg-desktop-portal-kde
 qt6-wayland
 konsole
 dolphin
+# Apps: the Cosmo's set (cosmo-plasma.list), without the Cosmo power
+# profiles (tuned-ppd: its profiles are Cosmo-specific).
+kate
+gwenview
+okular
+kde-spectacle
+ark
+kcalc
+plasma-systemmonitor
+kinfocenter
+filelight
+kdeconnect
+drkonqi
+systemd-coredump
+haruna
+elisa
+plasma-discover
+plasma-discover-backend-flatpak
+flatpak
+# Firefox from Mozilla's repository (files from overlay-cosmo/etc/apt,
+# devices/gemini618.common)
+firefox
+thunderbird
+kpat
+ksudoku
+kblocks
