@@ -1,0 +1,19 @@
+# Internal Wi-Fi bring-up -> wlan0 (/usr/local/sbin/gemini618-wifi). No
+# Before=NetworkManager.service: NM picks wlan0 up via udev when it appears.
+# Before=gemini618-boot-ok.service: the boot tripwire (TRY/OK) covers the
+# CONSYS bring-up. A kernel crash here (oops -> panic -> watchdog reset)
+# leaves the state at TRY, so the next boot stays in the rescue initramfs
+# instead of looping. A failing script does not block boot-ok (no Requires).
+[Unit]
+Description=Gemini internal Wi-Fi (MT6797 CONSYS) -> wlan0
+After=local-fs.target systemd-udevd.service systemd-modules-load.service
+Before=gemini618-boot-ok.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=90
+ExecStart=/usr/local/sbin/gemini618-wifi
+
+[Install]
+WantedBy=multi-user.target

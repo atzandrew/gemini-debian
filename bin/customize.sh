@@ -252,6 +252,14 @@ if [ "$DEVICE" = cosmo ] || [ "$DEVICE" = astro ] || [ "$DEVICE" = gemini618 ]; 
     : > "$R/etc/resolv.conf"
 fi
 
+if [ "$DEVICE" = gemini618 ]; then
+    # cfg80211 in the gemini-linux618 kernel trusts only the upstream
+    # wireless-regdb signing keys (compiled-in certs); Debian's default
+    # alternative is its own re-signed copy ("loaded regulatory.db is
+    # malformed or signature is missing/invalid"). Use the upstream-signed one.
+    in_chroot update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream >/dev/null
+fi
+
 if [ "$DEVICE" = astro ]; then
     # Display helpers (astro-linux618 initramfs/, busybox scripts): run with
     # busybox's applets first on PATH (astro-console.service), as in the
@@ -294,7 +302,7 @@ if [ "$DEVICE" = gemini618 ]; then
     in_chroot systemctl is-enabled sshd-keygen.service >/dev/null 2>&1 || { echo "!! sshd-keygen.service not enabled"; exit 1; }
     # Boot confirmation must not depend on SSH/network.
     ! grep -qiE '^(After|Wants|Requires|BindsTo)=.*(ssh|network)' "$R/etc/systemd/system/gemini618-boot-ok.service" || { echo "!! gemini618-boot-ok depends on SSH/network"; exit 1; }
-    for u in ssh.service NetworkManager.service gemini618-boot-ok.service gemini618-usb-dhcp.service gemini-growfs.service; do
+    for u in ssh.service NetworkManager.service gemini618-boot-ok.service gemini618-usb-dhcp.service gemini-growfs.service gemini618-wifi.service; do
         in_chroot systemctl is-enabled "$u" >/dev/null 2>&1 || { echo "!! $u not enabled"; exit 1; }
     done
     # Rule 5 failsafes after the handoff (gemini-linux618 AGENTS.md).
@@ -310,6 +318,10 @@ if [ "$DEVICE" = gemini618 ]; then
     grep -q "PARTLABEL=userdata / " "$R/etc/fstab" || { echo "!! fstab root is not PARTLABEL=userdata"; exit 1; }
     ! in_chroot dpkg -s parted >/dev/null 2>&1 || { echo "!! parted installed (GPT holds the bootloaders)"; exit 1; }
     [ -s "$R/home/$GEMINI_USER/.ssh/authorized_keys" ] || { echo "!! no SSH key for $GEMINI_USER"; exit 1; }
+    # Wi-Fi bring-up runs inside the boot tripwire (crash -> rescue, no loop).
+    grep -qx "Before=gemini618-boot-ok.service" "$R/etc/systemd/system/gemini618-wifi.service" || { echo "!! gemini618-wifi not ordered before boot-ok"; exit 1; }
+    [ -x "$R/usr/local/sbin/gemini618-wifi" ] || { echo "!! gemini618-wifi not executable"; exit 1; }
+    [ "$(readlink "$R/etc/alternatives/regulatory.db")" = /lib/firmware/regulatory.db-upstream ] || { echo "!! regulatory.db is not the upstream-signed copy"; exit 1; }
     [ -f "$R/usr/share/X11/xkb/symbols/gemini" ] || { echo "!! gemini xkb symbols missing"; exit 1; }
     grep -qx "XKBLAYOUT=\"gemini\"" "$R/etc/default/keyboard" || { echo "!! keyboard layout is not gemini"; exit 1; }
     echo "    customize: ok (gemini618)"

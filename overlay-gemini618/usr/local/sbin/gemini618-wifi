@@ -1,0 +1,94 @@
+#!/bin/bash
+# gemini618-wifi — bring up the Gemini's internal Wi-Fi (MT6797 CONSYS) -> wlan0
+# on the gemini-linux618 kernel.
+#
+# The image ships no MediaTek blobs and no per-unit data. Before loading the
+# drivers this copies, read-only (debugfs without -w / dd from the block
+# device, nothing mounted):
+#   - Wi-Fi/WMT firmware from this unit's Android "system" partition
+#     (/vendor/firmware/...) into /lib/firmware, if missing;
+#   - this unit's factory Wi-Fi NVRAM record (MAC, 5 GHz enable, TX
+#     calibration) from the "nvram" partition into
+#     /var/lib/gemini618-wifi/WIFI, if missing.
+#
+# The factory record: stock 3.18 gen3 WIFI_CFG_PARAM_STRUCT, 512 bytes
+# (CFG_Wifi_File.h:303). In this unit's nvram partition it sits at offset
+# 0x40042, after the region marker aa 1f; it starts with the version 06 01 and
+# the MAC at bytes 4..9. Android's working copy (nvdata /APCFG/APRDEB/WIFI)
+# had a zero MAC on the test unit, so it is not used. A record that fails the
+# checks is skipped: the driver then runs on defaults (2.4 GHz only, MAC from
+# the time tick).
+#
+# Then loads btif -> wmt_drv -> wmt_chrdev_wifi -> wlan_drv_gen3, hands the
+# record to the driver as stock userspace does ("WR-BUF:NVRAM" + record in one
+# write to /dev/wmtWifi) and powers Wi-Fi on (echo 1 > /dev/wmtWifi).
+# NetworkManager picks wlan0 up via udev.
+set -u
+FW="ROMv3_patch_1_0_hdr.bin ROMv3_patch_1_1_hdr.bin WIFI_RAM_CODE_6797 WMT_SOC.cfg"
+STATE=/var/lib/gemini618-wifi
+NVREC=512           # sizeof(WIFI_CFG_PARAM_STRUCT), stock layout (no PCC)
+NVOFF=$((0x40042))  # factory record in the nvram partition
+say() { echo "gemini618-wifi: $*"; }
+part() { # GPT name -> device
+    local i
+    for i in $(seq 1 10); do
+        [ -e "/dev/disk/by-partlabel/$1" ] && { readlink -f "/dev/disk/by-partlabel/$1"; return 0; }
+        sleep 1
+    done
+    return 1
+}
+hexat() { # $1 = file, $2 = offset, $3 = length -> hex, no spaces
+    od -A n -t x1 -j "$2" -N "$3" "$1" | tr -d ' \n'
+}
+
+if s=$(part system); then
+    for f in $FW; do
+        [ -s "/lib/firmware/$f" ] && continue
+        t=$(mktemp)
+        /usr/sbin/debugfs -R "dump /vendor/firmware/$f $t" "$s" >/dev/null 2>&1
+        if [ -s "$t" ]; then
+            install -m 644 "$t" "/lib/firmware/$f" && say "firmware $f copied from $s"
+        else
+            say "WARNING: no /vendor/firmware/$f on $s"
+        fi
+        rm -f "$t"
+    done
+else
+    say "WARNING: no system partition"
+fi
+
+mkdir -p "$STATE"
+if [ ! -s "$STATE/WIFI" ] && n=$(part nvram); then
+    t=$(mktemp)
+    dd if="$n" of="$t" bs=1 skip=$((NVOFF - 2)) count=$((NVREC + 2)) status=none
+    # marker aa 1f, version 06 01, MAC not all zero
+    if [ "$(hexat "$t" 0 4)" = aa1f0601 ] && [ "$(hexat "$t" 6 6)" != 000000000000 ]; then
+        tail -c $NVREC "$t" > "$STATE/WIFI" && chmod 600 "$STATE/WIFI"
+        say "NVRAM factory record copied from $n"
+    else
+        say "WARNING: no factory Wi-Fi record at $n+$NVOFF (driver defaults)"
+    fi
+    rm -f "$t"
+fi
+
+for m in btif wmt_drv wmt_chrdev_wifi wlan_drv_gen3; do
+    modprobe "$m" || { say "modprobe $m failed"; exit 1; }
+done
+for i in $(seq 1 10); do [ -c /dev/wmtWifi ] && break; sleep 0.5; done
+
+# The record must reach the driver before power-on (read at probe).
+if [ "$(stat -c %s "$STATE/WIFI" 2>/dev/null || echo 0)" -eq $NVREC ]; then
+    t=$(mktemp)
+    { printf 'WR-BUF:NVRAM'; cat "$STATE/WIFI"; } > "$t"
+    dd if="$t" of=/dev/wmtWifi bs=$((NVREC + 12)) count=1 status=none \
+        && say "NVRAM handed to the driver" \
+        || say "WARNING: NVRAM write failed (driver defaults, 2.4 GHz only)"
+    rm -f "$t"
+else
+    say "WARNING: no NVRAM record (driver defaults, 2.4 GHz only)"
+fi
+
+echo 1 > /dev/wmtWifi || { say "Wi-Fi power-on failed (dmesg: WMT)"; exit 1; }
+for i in $(seq 1 20); do [ -e /sys/class/net/wlan0 ] && break; sleep 0.5; done
+[ -e /sys/class/net/wlan0 ] || { say "no wlan0 after power-on"; exit 1; }
+say "wlan0 up"
