@@ -6,7 +6,9 @@
 # drivers this copies, read-only (debugfs without -w / dd from the block
 # device, nothing mounted):
 #   - Wi-Fi/WMT firmware from this unit's Android "system" partition
-#     (/vendor/firmware/...) into /lib/firmware, if missing;
+#     (/vendor/firmware/...) into /lib/firmware, if missing; the FM patch,
+#     coefficient and config files of the same CONSYS come along for
+#     mtk_fm_drv (loaded on demand, not by this script);
 #   - this unit's factory Wi-Fi NVRAM record (MAC, 5 GHz enable, TX
 #     calibration) from the "nvram" partition into
 #     /var/lib/gemini618-wifi/WIFI, if missing.
@@ -24,7 +26,8 @@
 # write to /dev/wmtWifi) and powers Wi-Fi on (echo 1 > /dev/wmtWifi).
 # NetworkManager picks wlan0 up via udev.
 set -u
-FW="ROMv3_patch_1_0_hdr.bin ROMv3_patch_1_1_hdr.bin WIFI_RAM_CODE_6797 WMT_SOC.cfg"
+FW="ROMv3_patch_1_0_hdr.bin ROMv3_patch_1_1_hdr.bin WIFI_RAM_CODE_6797 WMT_SOC.cfg
+    fm_cust.cfg mt6631_fm_v1_patch.bin mt6631_fm_v1_coeff.bin"
 STATE=/var/lib/gemini618-wifi
 NVREC=512           # sizeof(WIFI_CFG_PARAM_STRUCT), stock layout (no PCC)
 NVOFF=$((0x40042))  # factory record in the nvram partition
