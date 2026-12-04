@@ -1,0 +1,9 @@
+# Masked by bin/apply-files.sh (gemini618 image).
+# No system sleep until the panel power-off and bias_check are ported to
+# 6.18 (gemini-linux618 AGENTS.md rule 4: sleeping with the LCD bias on
+# burns the panel). The kernel is built without CONFIG_SUSPEND as well.
+hibernate.target
+hybrid-sleep.target
+suspend-then-hibernate.target
+suspend.target
+sleep.target

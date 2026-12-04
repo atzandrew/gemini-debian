@@ -1,0 +1,20 @@
+# USB link to the computer on the left port (g_ether gadget, built into the
+# kernel). Static: the Gemini is @USB_ADDR@, as in its rescue initramfs;
+# gemini618-usb-dhcp.service hands the computer its address. SSH only: no
+# gateway, no DNS, no NAT either way.
+[connection]
+id=usb0
+type=ethernet
+interface-name=usb0
+autoconnect=true
+
+[ethernet]
+
+[ipv4]
+method=manual
+address1=@USB_ADDR@
+never-default=true
+ignore-auto-dns=true
+
+[ipv6]
+method=disabled

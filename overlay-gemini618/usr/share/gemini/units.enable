@@ -1,0 +1,4 @@
+# Units enabled by bin/apply-files.sh (gemini618 image).
+gemini-growfs.service
+gemini618-boot-ok.service
+gemini618-usb-dhcp.service

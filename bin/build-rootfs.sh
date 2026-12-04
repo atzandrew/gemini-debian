@@ -26,7 +26,8 @@ die() { echo "!! $*" >&2; exit 1; }
 [ "$DEVICE" != gemini ] || command -v nix >/dev/null || die "nix not found"
 case "$DEVICE" in gemini) ;; cosmo) [ "${DEVICE_LOADED:-}" = cosmo ] || die "devices/cosmo.env not loaded" ;;
     astro) [ "${DEVICE_LOADED:-}" = astro ] || die "devices/astro.env not loaded" ;;
-    *) die "unknown DEVICE=$DEVICE (gemini, cosmo or astro)" ;; esac
+    gemini618) [ "${DEVICE_LOADED:-}" = gemini618 ] || die "devices/gemini618.env not loaded" ;;
+    *) die "unknown DEVICE=$DEVICE (gemini, gemini618, cosmo or astro)" ;; esac
 command -v podman >/dev/null || die "podman not found — install it with: sudo dnf install podman"
 command -v openssl >/dev/null || die "openssl not found"
 
@@ -182,10 +183,52 @@ stage_astro() {
     echo "    files tree: $(find "$F" -type f | wc -l) files"
 }
 
+# Gemini PDA on 6.18: kernel modules from gemini-linux618 (out/modroot),
+# files tree from overlay-gemini618/ plus the shared files named in
+# devices/gemini618.common. The DEVICE=gemini (gemini-nixos) path is separate.
+stage_gemini618() {
+    local K MODS f krev drev
+    K=$(cd "$HERE" && cd "$GEMINI618_KERNEL_DIR" && pwd) || die "gemini-linux618 not found at $GEMINI618_KERNEL_DIR"
+    echo "==> 1/3 kernel modules from $K"
+    MODS=$K/out/modroot/lib/modules
+    [ -d "$MODS/$EXPECT_KVER/kernel" ] || die "no $MODS/$EXPECT_KVER (run bin/build-kernel.sh in $K)"
+    KVER=$EXPECT_KVER
+    mkdir -p "$STAGE/modules" "$STAGE/firmware"
+    cp -r "$MODS/$KVER" "$STAGE/modules/"
+    echo "$KVER" > "$STAGE/kver"
+    krev=$(cat "$K/out/modroot/gemini-linux618-rev" 2>/dev/null || echo "unknown")
+    drev=$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo "?")
+    [ -z "$(git -C "$HERE" status --porcelain --untracked-files=no -- bin config.env devices overlay-gemini618 packages 2>/dev/null)" ] || drev="$drev +uncommitted changes"
+    {
+        echo "built: $(date -Is) on $(hostname)"
+        echo "device: gemini618"
+        echo "gemini-linux618: $krev"
+        echo "gemini-debian: $drev"
+        echo "kernel: $KVER"
+        echo "suite: $DEBIAN_SUITE"
+    } > "$STAGE/build-info"
+    echo "    kernel: $KVER, modules: $(du -sh "$STAGE/modules" | cut -f1)"
+    F=$STAGE/files
+    mkdir -p "$F"
+    while read -r f; do
+        f=${f%%#*}; f=$(echo $f)
+        [ -n "$f" ] || continue
+        [ -f "$f" ] || die "devices/gemini618.common: $f missing"
+        install -D -m 644 "$f" "$F/${f#*/}"
+    done < devices/gemini618.common
+    cp -r overlay-gemini618/. "$F/"
+    sed -i "s|@USB_ADDR@|$USB_ADDR|g" "$F/etc/NetworkManager/system-connections/usb0.nmconnection"
+    install -D -m 644 "$STAGE/build-info" "$F/etc/gemini/build-info"
+    rm -rf "$STAGE/firstboot" && mkdir -p "$STAGE/firstboot"
+    echo "    files tree: $(find "$F" -type f | wc -l) files"
+}
+
 if [ "$DEVICE" = cosmo ]; then
 stage_cosmo
 elif [ "$DEVICE" = astro ]; then
 stage_astro
+elif [ "$DEVICE" = gemini618 ]; then
+stage_gemini618
 else
 echo "==> 1/3 kernel modules + firmware from $NIXOS"
 SYS=$(cd "$NIXOS" && nix build .#packages.aarch64-linux.toplevel --print-out-paths --no-link)

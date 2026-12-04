@@ -1,0 +1,5 @@
+# Gemini PDA on 6.18 (DEVICE=gemini618): base system additions.
+# busybox: udhcpd for the USB link (gemini618-usb-dhcp.service)
+busybox
+console-setup
+xkb-data

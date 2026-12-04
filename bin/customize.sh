@@ -192,8 +192,8 @@ echo "    customize: fstab"
 # The boot image's initrd rewrites the first field of the "/" line to the
 # partition it actually mounted (mmcblk0 vs mmcblk1 varies), so the device
 # name here is only a placeholder. Keep the "<dev> / " shape.
-if [ "$DEVICE" = cosmo ] || [ "$DEVICE" = astro ]; then
-# Cosmo/Astro: the initramfs mounts userdata itself; name it by GPT label.
+if [ "$DEVICE" = cosmo ] || [ "$DEVICE" = astro ] || [ "$DEVICE" = gemini618 ]; then
+# Cosmo/Astro/Gemini 6.18: the initramfs mounts userdata itself; name it by GPT label.
 cat > "$R/etc/fstab" <<'EOF'
 PARTLABEL=userdata / ext4 defaults,noatime,errors=remount-ro 0 1
 EOF
@@ -242,7 +242,7 @@ fi
 
 echo "    customize: base services"
 in_chroot systemctl enable ssh.service NetworkManager.service systemd-timesyncd.service
-if [ "$DEVICE" = cosmo ] || [ "$DEVICE" = astro ]; then
+if [ "$DEVICE" = cosmo ] || [ "$DEVICE" = astro ] || [ "$DEVICE" = gemini618 ]; then
     # Host-specific files must not ship. SSH host keys: each Cosmo makes its
     # own at first start (sshd-keygen.service, drop-in in overlay-cosmo).
     # resolv.conf: a copy of the build host's; NetworkManager writes it on
@@ -281,6 +281,38 @@ fix_rel /etc/os-release ../usr/lib/os-release
 [ -x "$R/usr/sbin/init" ] || { echo "!! /usr/sbin/init missing (systemd-sysv)"; exit 1; }
 [ -f "$R/etc/os-release" ] || { echo "!! /etc/os-release missing"; exit 1; }
 [ -d "$R/usr/lib/modules/$KVER/kernel" ] || { echo "!! modules not installed"; exit 1; }
+if [ "$DEVICE" = gemini618 ]; then
+    for d in / /etc /usr /usr/bin /usr/sbin /usr/lib /usr/local /usr/local/sbin /usr/share /var /home; do
+        m=$(stat -c %a "$R$d"); [ "$m" = 755 ] || { echo "!! $d has mode $m (want 755)"; exit 1; }
+    done
+    for t in sshd nmcli resize2fs setupcon busybox; do
+        in_chroot sh -c "command -v $t" >/dev/null || { echo "!! $t missing"; exit 1; }
+    done
+    ! compgen -G "$R/etc/ssh/ssh_host_*" >/dev/null || { echo "!! image carries SSH host keys"; exit 1; }
+    [ -f "$R/etc/resolv.conf" ] && [ ! -L "$R/etc/resolv.conf" ] && [ ! -s "$R/etc/resolv.conf" ] || { echo "!! /etc/resolv.conf is not empty (build host DNS)"; exit 1; }
+    grep -qx 'ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key' "$R/etc/systemd/system/sshd-keygen.service.d/missing-keys.conf" || { echo "!! sshd-keygen drop-in missing"; exit 1; }
+    in_chroot systemctl is-enabled sshd-keygen.service >/dev/null 2>&1 || { echo "!! sshd-keygen.service not enabled"; exit 1; }
+    # Boot confirmation must not depend on SSH/network.
+    ! grep -qiE '^(After|Wants|Requires|BindsTo)=.*(ssh|network)' "$R/etc/systemd/system/gemini618-boot-ok.service" || { echo "!! gemini618-boot-ok depends on SSH/network"; exit 1; }
+    for u in ssh.service NetworkManager.service gemini618-boot-ok.service gemini618-usb-dhcp.service gemini-growfs.service; do
+        in_chroot systemctl is-enabled "$u" >/dev/null 2>&1 || { echo "!! $u not enabled"; exit 1; }
+    done
+    # Rule 5 failsafes after the handoff (gemini-linux618 AGENTS.md).
+    grep -qx "kernel.panic_on_oops = 1" "$R/etc/sysctl.d/90-gemini618-panic.conf" || { echo "!! panic_on_oops sysctl missing"; exit 1; }
+    grep -qx "RuntimeWatchdogSec=30s" "$R/etc/systemd/system.conf.d/gemini618-watchdog.conf" || { echo "!! systemd watchdog not configured"; exit 1; }
+    # Rule 4: no system sleep until the panel power-off is ported.
+    for u in suspend.target sleep.target hibernate.target; do
+        [ "$(in_chroot systemctl is-enabled "$u" 2>/dev/null)" = masked ] || { echo "!! $u not masked (no sleep on 6.18 yet)"; exit 1; }
+    done
+    grep -qx "method=manual" "$R/etc/NetworkManager/system-connections/usb0.nmconnection" || { echo "!! usb0 not static"; exit 1; }
+    grep -qx "address1=10.15.20.1/24" "$R/etc/NetworkManager/system-connections/usb0.nmconnection" || { echo "!! usb0 address wrong (static, no gateway)"; exit 1; }
+    grep -qx "start 10.15.20.2" "$R/etc/gemini618/udhcpd-usb0.conf" && ! grep -qE "^option (router|dns)" "$R/etc/gemini618/udhcpd-usb0.conf" || { echo "!! usb0 DHCP lease wrong (must have no router/DNS)"; exit 1; }
+    grep -q "PARTLABEL=userdata / " "$R/etc/fstab" || { echo "!! fstab root is not PARTLABEL=userdata"; exit 1; }
+    ! in_chroot dpkg -s parted >/dev/null 2>&1 || { echo "!! parted installed (GPT holds the bootloaders)"; exit 1; }
+    [ -s "$R/home/$GEMINI_USER/.ssh/authorized_keys" ] || { echo "!! no SSH key for $GEMINI_USER"; exit 1; }
+    echo "    customize: ok (gemini618)"
+    exit 0
+fi
 if [ "$DEVICE" = cosmo ]; then
     for d in / /etc /usr /usr/bin /usr/sbin /usr/lib /usr/local /usr/local/sbin /usr/share /var /home; do
         m=$(stat -c %a "$R$d"); [ "$m" = 755 ] || { echo "!! $d has mode $m (want 755)"; exit 1; }
