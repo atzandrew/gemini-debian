@@ -1,0 +1,7 @@
+# Gemini built-in keyboard: layout "gemini" (usr/share/X11/xkb/symbols/gemini),
+# US silkscreen variant. console-setup builds the console keymap from it.
+XKBMODEL="pc105"
+XKBLAYOUT="gemini"
+XKBVARIANT="us"
+XKBOPTIONS=""
+BACKSPACE="guess"

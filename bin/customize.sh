@@ -310,6 +310,8 @@ if [ "$DEVICE" = gemini618 ]; then
     grep -q "PARTLABEL=userdata / " "$R/etc/fstab" || { echo "!! fstab root is not PARTLABEL=userdata"; exit 1; }
     ! in_chroot dpkg -s parted >/dev/null 2>&1 || { echo "!! parted installed (GPT holds the bootloaders)"; exit 1; }
     [ -s "$R/home/$GEMINI_USER/.ssh/authorized_keys" ] || { echo "!! no SSH key for $GEMINI_USER"; exit 1; }
+    [ -f "$R/usr/share/X11/xkb/symbols/gemini" ] || { echo "!! gemini xkb symbols missing"; exit 1; }
+    grep -qx "XKBLAYOUT=\"gemini\"" "$R/etc/default/keyboard" || { echo "!! keyboard layout is not gemini"; exit 1; }
     echo "    customize: ok (gemini618)"
     exit 0
 fi

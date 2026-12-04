@@ -8,3 +8,6 @@ overlay-cosmo/etc/systemd/system/sshd-keygen.service.d/missing-keys.conf
 overlay-cosmo/etc/systemd/system.conf.d/10-cosmo-quiet-status.conf
 # NetworkManager manages the g_ether gadget interface.
 overlay-cosmo/etc/udev/rules.d/86-cosmo-usb0-managed.rules
+# Console: Ctrl+Fn+Alt+Backspace = Ctrl+Alt+Delete (Fn is AltGr on the
+# console with the gemini xkb layout, as with the Cosmo's).
+overlay-cosmo/etc/console-setup/remap.inc
