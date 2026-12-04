@@ -156,7 +156,7 @@ scale2() {
 
 echo "    customize: gemini files + services"
 bash /work/bin/apply-files.sh "$R" "$S/files"
-if [ "$DEVICE" = cosmo ]; then
+if [ "$DEVICE" = cosmo ] || [ "$DEVICE" = gemini618 ]; then
     # SDDM's KWin: the same rotation and scale as the desktop default.
     SH=$(in_chroot getent passwd sddm | cut -d: -f6)
     [ -n "$SH" ] || { echo "!! no sddm user"; exit 1; }
@@ -319,6 +319,14 @@ if [ "$DEVICE" = gemini618 ]; then
     ! in_chroot dpkg -s parted >/dev/null 2>&1 || { echo "!! parted installed (GPT holds the bootloaders)"; exit 1; }
     [ -s "$R/home/$GEMINI_USER/.ssh/authorized_keys" ] || { echo "!! no SSH key for $GEMINI_USER"; exit 1; }
     # Wi-Fi bring-up runs inside the boot tripwire (crash -> rescue, no loop).
+    for t in sddm startplasma-wayland kwin_wayland; do
+        in_chroot sh -c "command -v $t" >/dev/null || { echo "!! $t missing (desktop)"; exit 1; }
+    done
+    in_chroot systemctl is-enabled sddm.service >/dev/null 2>&1 || { echo "!! sddm.service not enabled"; exit 1; }
+    [ -s "$R/var/lib/sddm/.config/kwinoutputconfig.json" ] || { echo "!! SDDM greeter output config (rotation) missing"; exit 1; }
+    for u in sleep.target suspend.target; do
+        [ "$(readlink "$R/etc/systemd/system/$u")" = /dev/null ] || { echo "!! $u not masked (no sleep on 6.18 yet)"; exit 1; }
+    done
     grep -qx "Before=gemini618-boot-ok.service" "$R/etc/systemd/system/gemini618-wifi.service" || { echo "!! gemini618-wifi not ordered before boot-ok"; exit 1; }
     [ -x "$R/usr/local/sbin/gemini618-wifi" ] || { echo "!! gemini618-wifi not executable"; exit 1; }
     grep -q "^Before=.*gemini618-boot-ok.service" "$R/etc/systemd/system/gemini618-bt.service" || { echo "!! gemini618-bt not ordered before boot-ok"; exit 1; }

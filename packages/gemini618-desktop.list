@@ -1,0 +1,6 @@
+# Gemini 6.18 login: SDDM with the Breeze theme on Wayland (KWin as its
+# compositor, overlay-gemini618/etc/sddm.conf.d/10-gemini618.conf), as on
+# the Cosmo. Installed without Recommends (EXTRA_LISTS).
+sddm
+sddm-theme-breeze
+kde-config-sddm

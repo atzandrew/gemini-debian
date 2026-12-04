@@ -11,3 +11,7 @@ overlay-cosmo/etc/udev/rules.d/86-cosmo-usb0-managed.rules
 # Console: Ctrl+Fn+Alt+Backspace = Ctrl+Alt+Delete (Fn is AltGr on the
 # console with the gemini xkb layout, as with the Cosmo's).
 overlay-cosmo/etc/console-setup/remap.inc
+# Desktop: KWin defaults shared with the Gemini (6.6) and the Cosmo
+# (Rotated90 to match fbcon=rotate:3, scale 2.25, blur off).
+overlay/etc/skel/.config/kwinrc
+overlay/etc/skel/.config/kwinoutputconfig.json

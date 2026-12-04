@@ -1,0 +1,19 @@
+# Gemini 6.18 desktop: KDE Plasma 6 (Wayland) on panfrost + geminipda-drm,
+# installed WITH Recommends (devices/gemini618.env DESKTOP_LISTS), as
+# cosmo-plasma.list. Core desktop only; apps come later.
+plasma-desktop
+plasma-workspace
+kwin-wayland
+plasma-pa
+plasma-nm
+powerdevil
+bluedevil
+breeze
+kscreen
+systemsettings
+kde-cli-tools
+polkit-kde-agent-1
+xdg-desktop-portal-kde
+qt6-wayland
+konsole
+dolphin
