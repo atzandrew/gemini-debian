@@ -272,6 +272,10 @@ if [ "$DEVICE" = astro ]; then
     # initramfs.
     echo "    customize: astro display helpers + busybox applets"
     chmod 755 "$R/usr/bin/astro-console" "$R/usr/bin/astro-disp"
+    # apply-files installs everything 0644 (only /usr/local/{s,}bin made
+    # executable): the display check (astro-display.service) and the greeter
+    # idle helper (SDDM's KWin) need their x bit back.
+    chmod 755 "$R/usr/bin/astro-display-check" "$R/usr/libexec/astro-greeter-idle"
     chmod 755 "$R/usr/libexec/astro-bb/busybox"
     for a in $(in_chroot /usr/libexec/astro-bb/busybox --list); do
         [ -e "$R/usr/libexec/astro-bb/$a" ] || ln -s busybox "$R/usr/libexec/astro-bb/$a"
@@ -487,6 +491,7 @@ if [ "$DEVICE" = astro ]; then
     grep -qx "export KWIN_COMPOSE=O2ES" "$R/etc/xdg/plasma-workspace/env/astro.sh" || { echo "!! KWin not set to OpenGL ES (GL error flood on desktop GL)"; exit 1; }
     grep -q "^CompositorCommand=env KWIN_COMPOSE=O2ES" "$R/etc/sddm.conf.d/astro.conf" || { echo "!! SDDM greeter KWin not on OpenGL ES"; exit 1; }
     grep -qx "CompositorCommand=.*kwin_wayland .* /usr/libexec/astro-greeter-idle" "$R/etc/sddm.conf.d/astro.conf" || { echo "!! SDDM's KWin does not start astro-greeter-idle"; exit 1; }
+    [ -x "$R/usr/bin/astro-display-check" ] || { echo "!! astro-display-check not executable (astro-display.service)"; exit 1; }
     [ -x "$R/usr/libexec/astro-greeter-idle" ] || { echo "!! astro-greeter-idle missing"; exit 1; }
     for t in kwin_wayland swayidle kscreen-doctor; do
         in_chroot sh -c "command -v $t" >/dev/null || { echo "!! $t missing (greeter idle screen-off)"; exit 1; }
