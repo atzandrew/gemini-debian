@@ -276,6 +276,17 @@ if [ "$DEVICE" = astro ]; then
     for a in $(in_chroot /usr/libexec/astro-bb/busybox --list); do
         [ -e "$R/usr/libexec/astro-bb/$a" ] || ln -s busybox "$R/usr/libexec/astro-bb/$a"
     done
+    # parted: the GPT holds the bootloaders, so no partitioning tool on the
+    # command line. Plasma cannot go without the package on trixie
+    # (plasma-workspace -> udisks2 -> parted), so its binaries are diverted
+    # (dpkg-divert survives upgrades) and left non-executable.
+    if in_chroot dpkg -s parted >/dev/null 2>&1; then
+        echo "    customize: parted/partprobe diverted to *.disabled"
+        for b in /usr/sbin/parted /usr/sbin/partprobe; do
+            in_chroot dpkg-divert --local --rename --divert "$b.disabled" --add "$b" >/dev/null
+            [ ! -e "$R$b.disabled" ] || chmod 644 "$R$b.disabled"
+        done
+    fi
 fi
 
 echo "    customize: boot-handoff checks"
@@ -463,7 +474,9 @@ if [ "$DEVICE" = astro ]; then
     grep -q "PARTLABEL=userdata / " "$R/etc/fstab" || { echo "!! fstab root is not PARTLABEL=userdata"; exit 1; }
     [ -f "$R/usr/share/X11/xkb/symbols/cosmo" ] || { echo "!! cosmo xkb symbols missing"; exit 1; }
     grep -qx "XKBLAYOUT=\"cosmo\"" "$R/etc/default/keyboard" || { echo "!! keyboard layout is not cosmo"; exit 1; }
-    ! in_chroot dpkg -s parted >/dev/null 2>&1 || { echo "!! parted installed (GPT holds the bootloaders)"; exit 1; }
+    for b in /usr/sbin/parted /usr/sbin/partprobe; do
+        ! in_chroot dpkg -s parted >/dev/null 2>&1 || { [ ! -e "$R$b" ] && [ "$(in_chroot dpkg-divert --truename "$b")" = "$b.disabled" ]; } || { echo "!! $b usable (GPT holds the bootloaders; must be diverted)"; exit 1; }
+    done
     [ -s "$R/home/$GEMINI_USER/.ssh/authorized_keys" ] || { echo "!! no SSH key for $GEMINI_USER"; exit 1; }
     # Login screen: KWin greeter with the idle screen-off (OLED burn-in rule).
     grep -qx "DisplayServer=wayland" "$R/etc/sddm.conf.d/astro.conf" || { echo "!! SDDM greeter is not Wayland"; exit 1; }
