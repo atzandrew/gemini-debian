@@ -25,3 +25,10 @@ gstreamer1.0-tools
 # (overlay-astro/etc/apt/sources.list.d/mozilla.sources), as the Cosmo;
 # Debian's ESR lacks the canvas fixes (astro-linux618 docs/firefox-perf.md)
 firefox
+# apps and GPU test tools (2026-12-05, after the Android reference run)
+kate
+chromium
+box64
+glmark2-es2-wayland
+vulkan-tools
+mesa-utils
