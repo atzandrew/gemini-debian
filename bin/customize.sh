@@ -441,7 +441,7 @@ if [ "$DEVICE" = astro ]; then
     # Boot confirmation must not depend on SSH/network (else a network
     # problem would send every other boot to the rescue initramfs).
     ! grep -qiE '^(After|Wants|Requires|BindsTo)=.*(ssh|network)' "$R/etc/systemd/system/astro-boot-ok.service" || { echo "!! astro-boot-ok depends on SSH/network"; exit 1; }
-    for u in ssh.service NetworkManager.service astro-boot-ok.service astro-console.service gemini-growfs.service; do
+    for u in ssh.service NetworkManager.service astro-boot-ok.service astro-display.service gemini-growfs.service; do
         in_chroot systemctl is-enabled "$u" >/dev/null 2>&1 || { echo "!! $u not enabled"; exit 1; }
     done
     # Rule 5 failsafes after the handoff (astro-linux618 AGENTS.md).
