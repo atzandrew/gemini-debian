@@ -32,3 +32,6 @@ overlay-cosmo/usr/share/gemini/flathub.flatpakrepo
 # (script from gemini-nixos, bin/build-rootfs.sh stage_gemini618).
 overlay/etc/udev/rules.d/99-gemini-charger.rules
 overlay/etc/systemd/system/gemini-battery-guard.service
+# MT6351 fuel gauge (gemini-linux618 c2): load at boot as the System battery.
+overlay/etc/modprobe.d/gemini-gauge.conf
+overlay/etc/modules-load.d/gemini-gauge.conf
