@@ -35,3 +35,9 @@ overlay/etc/systemd/system/gemini-battery-guard.service
 # MT6351 fuel gauge (gemini-linux618 c2): load at boot as the System battery.
 overlay/etc/modprobe.d/gemini-gauge.conf
 overlay/etc/modules-load.d/gemini-gauge.conf
+# Plasma display settings from the 6.6 image (2026-10-03 display work):
+# KWin commit margin for geminipda-drm's full-frame copy (else every flip
+# misses its vblank: 30 fps) and panfrost AFBC off (Qt's partial uploads
+# became thousands of GPU jobs). Revisit after D2 zero-copy flips.
+overlay/etc/environment
+overlay/etc/xdg/plasma-workspace/env/gemini.sh
