@@ -5,3 +5,4 @@ gemini618-usb-dhcp.service
 gemini618-wifi.service
 gemini618-bt.service
 sddm.service
+gemini-battery-guard.service

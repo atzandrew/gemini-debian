@@ -217,6 +217,12 @@ stage_gemini618() {
         install -D -m 644 "$f" "$F/${f#*/}"
     done < devices/gemini618.common
     cp -r overlay-gemini618/. "$F/"
+    # Battery guard, verbatim from gemini-nixos (its single source, as for
+    # the 6.6 image): poweroff at 3.50 V on battery, warnings, and the 2.5 A
+    # input limit put back after every plug-in (no charger IRQ on 6.18).
+    local NIXOS
+    NIXOS=$(cd "$HERE" && cd "$GEMINI_NIXOS_DIR" && pwd) || die "gemini-nixos not found at $GEMINI_NIXOS_DIR"
+    install -D -m 755 "$NIXOS/services/scripts/battery-guard.sh" "$F/usr/local/sbin/battery-guard.sh"
     install_wallpapers
     sed -i "s|@USB_ADDR@|$USB_ADDR|g" "$F/etc/NetworkManager/system-connections/usb0.nmconnection"
     install -D -m 644 "$STAGE/build-info" "$F/etc/gemini/build-info"

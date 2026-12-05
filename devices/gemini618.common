@@ -26,3 +26,9 @@ overlay-cosmo/etc/apt/sources.list.d/mozilla.sources
 overlay-cosmo/etc/apt/preferences.d/mozilla
 # Flathub remote for Discover (bin/customize.sh).
 overlay-cosmo/usr/share/gemini/flathub.flatpakrepo
+# Charging (ch1 BQ25896 driver): input limit 2.5 A on any source (the chip
+# reads every charger as a 500 mA USB port; stock detects the type with the
+# MT6351 BC1.2 block instead, not ported yet) and the battery guard unit
+# (script from gemini-nixos, bin/build-rootfs.sh stage_gemini618).
+overlay/etc/udev/rules.d/99-gemini-charger.rules
+overlay/etc/systemd/system/gemini-battery-guard.service
