@@ -31,7 +31,7 @@ device "Cosmo silver key", for the desktop to bind.
 Control: write a line to /run/cosmo-codi.cmd ("wake", "time", "battery",
 "usb", "reset", "raw <cmd> <hex payload>").
 """
-import os, sys, time, struct, select, termios, signal, subprocess, errno, fcntl
+import os, sys, time, struct, select, termios, signal, subprocess, errno, fcntl, mmap
 
 TTY = "/dev/ttyS1"
 RESET_GPIO = "77"
@@ -50,6 +50,10 @@ UI_SET_EVBIT, UI_SET_KEYBIT, UI_DEV_CREATE = 0x40045564, 0x40045565, 0x5501
 ST32_SET_LOCK = 45                # STM32 request on a silver key press
 SEQ = 1234
 STALL_BYTES = 1024                # TX queue past this = link not draining
+STUCK_SECS = 2                    # TX queue not empty for this long = transmitter stuck
+REVIVE_EVERY = 30                 # shortest time between two attempts to restart it
+UART_LCR, UART_MCR, UART_EFR = 0x0c, 0x10, 0x08   # ttyS1 register offsets
+EFR_ECB, EFR_XON1_XOFF1, MCR_XOFF = 0x10, 0x0a, 0x80
 SEND_TIMEOUT = 0.5                # longest wait for room in the TX queue
 MAGIC = b"X!X!"
 
@@ -149,8 +153,17 @@ class SilverKey:
 
 class Link:
     def __init__(self):
-        self.fd = os.open(TTY, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         self.silver = None
+        self.open_port()
+        self.buf = b""
+        self.pending = b""
+        self.unknown = set()
+        self.stalled = False
+        self.busy_since = None
+        self.revived = 0.0
+
+    def open_port(self):
+        self.fd = os.open(TTY, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         a = termios.tcgetattr(self.fd)
         a[0] = 0                                    # iflag: raw
         a[1] = 0                                    # oflag
@@ -159,10 +172,84 @@ class Link:
         a[4] = a[5] = termios.B115200
         termios.tcsetattr(self.fd, termios.TCSANOW, a)
         termios.tcflush(self.fd, termios.TCIOFLUSH)
+
+    def outq(self):
+        return struct.unpack("i", fcntl.ioctl(self.fd, termios.TIOCOUTQ,
+                                              struct.pack("i", 0)))[0]
+
+    def revive(self):
+        # After a suspend the transmitter of ttyS1 can stay halted for
+        # hours (seen 2026-12-05; kernel: "ttyS1: Unable to drain
+        # transmitter", cover display dark with the lid shut). The UART
+        # has latched "XOFF received" (MCR bit 7, visible with EFR ECB
+        # set) although software flow control is off, and holds the
+        # transmitter. The bit is read only: only a received XON clears
+        # it. So: flow control on with XON = "S", reset the STM32, whose
+        # boot banner starts with "S", flow control off again. 8250_mtk
+        # cannot do this itself; it writes EFR and XON1 at offsets this
+        # UART does not have. At 115200 baud a whole queue leaves in a
+        # tenth of a second, so bytes still queued after STUCK_SECS mean
+        # the transmitter is halted. True when the STM32 was reset: the
+        # caller starts over as after a service start.
+        now = time.monotonic()
+        queued = self.outq()
+        if not queued:
+            self.busy_since = None
+            return False
+        if self.busy_since is None:
+            self.busy_since = now
+            return False
+        if now - self.busy_since < STUCK_SECS or now - self.revived < REVIVE_EVERY:
+            return False
+        self.revived = now
+        try:
+            base = int(read("/sys/class/tty/%s/iomem_base" % os.path.basename(TTY)), 16)
+            mem = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+        except (OSError, ValueError) as e:
+            log("uart transmitter halted (%d bytes queued), no register access: %s"
+                % (queued, e))
+            return False
+        try:
+            reg = mmap.mmap(mem, mmap.PAGESIZE, offset=base)
+        finally:
+            os.close(mem)
+        def rd(off):
+            return struct.unpack_from("<I", reg, off)[0]
+        def wr(off, value):
+            struct.pack_into("<I", reg, off, value)
+        def mode_b(efr, xon, xoff):
+            # EFR, XON1/2 and XOFF1/2 answer at these offsets while LCR is 0xbf
+            lcr = rd(UART_LCR)
+            wr(UART_LCR, 0xbf)
+            wr(UART_EFR, efr)
+            for off, value in ((0x10, xon), (0x14, xon), (0x18, xoff), (0x1c, xoff)):
+                wr(off, value)
+            wr(UART_LCR, lcr)
+        try:
+            mode_b(EFR_ECB, 0, 0)
+            if not rd(UART_MCR) & MCR_XOFF:
+                mode_b(0, 0, 0)
+                log("uart transmitter halted (%d bytes queued), XOFF not latched"
+                    % queued)
+                return False
+            log("uart transmitter halted by a latched XOFF (%d bytes queued), "
+                "resetting the STM32 for an XON" % queued)
+            termios.tcflush(self.fd, termios.TCIOFLUSH)
+            mode_b(EFR_ECB | EFR_XON1_XOFF1, ord("S"), 0xfe)
+            reset_stm32()
+            deadline = time.monotonic() + 2
+            while rd(UART_MCR) & MCR_XOFF and time.monotonic() < deadline:
+                time.sleep(0.01)
+            cleared = not rd(UART_MCR) & MCR_XOFF
+            mode_b(0, 0, 0)
+        finally:
+            reg.close()
+        log("uart transmitter running again" if cleared
+            else "uart transmitter still halted")
         self.buf = b""
-        self.pending = b""
-        self.unknown = set()
         self.stalled = False
+        self.busy_since = None
+        return True
 
     def send(self, cmd, payload=b""):
         # Never block the main loop on the UART: if the transmitter stops
@@ -170,8 +257,7 @@ class Link:
         # "Unable to drain transmitter"), the lid and keyboard must keep
         # working. Frames are small; a queue past STALL_BYTES means the
         # link is not draining, so drop the frame instead of waiting.
-        outq = struct.unpack("i", fcntl.ioctl(self.fd, termios.TIOCOUTQ,
-                                              struct.pack("i", 0)))[0]
+        outq = self.outq()
         if outq > STALL_BYTES:
             if not self.stalled:
                 log("uart stalled (%d bytes queued), dropping frames" % outq)
@@ -398,6 +484,9 @@ def main():
             while b"\n" in ctlbuf:
                 line, ctlbuf = ctlbuf.split(b"\n", 1)
                 control(link, line.decode("utf-8", "replace"))
+        if woke and link.revive():
+            woke = False            # the STM32 was reset: start over
+            start = time.monotonic()
         now = time.monotonic()
         if not woke and now - start > 3:
             link.wake()
