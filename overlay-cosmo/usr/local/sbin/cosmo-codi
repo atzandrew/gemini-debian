@@ -17,6 +17,10 @@ The STM32 also switches the right USB-C port's data lines: after every
 STM32 reset it needs SYNC_RIGHT_USB_OTG_STATUS type 2, then type 1 (what
 Android sends on a right-port attach); until then a device on the right
 port never reaches the SoC. Left-port USB keeps working in that state.
+The same switch carries the HDMI adapter's DDC (EDID): with the Planet
+HDMI adapter attached (kernel cosmo-fusb301a sysfs "hdmi" = 1) it needs
+type 0, then a right-port power cycle so the monitor signals hotplug again
+and the display stack reads EDID (cosmo-linux618 docs/hdmi-stock.md).
 
 The lid (kernel gpio-keys SW_LID) is forwarded as stock does: on close the
 lid-close sequence (cover status 0), on open cover status 1 (stock
@@ -38,6 +42,8 @@ RESET_GPIO = "77"
 CTL = "/run/cosmo-codi.cmd"
 # Kernel cosmo-fusb301a: power-cycles the right port while it is the host.
 REPLUG = "/sys/bus/i2c/devices/3-0025/replug"
+# 1 while the HDMI adapter is on the right port; changes are sysfs_notify'd.
+HDMI = "/sys/bus/i2c/devices/3-0025/hdmi"
 BAT = "/sys/class/power_supply/battery"
 LID = "/dev/input/by-path/platform-gpio-keys-event"
 EVENT = struct.Struct("llHHi")    # struct input_event (64-bit)
@@ -262,11 +268,37 @@ def right_usb(link):
     # boot or an STM32 reset) can stay unseen: restart it. The driver does
     # nothing unless the right port is the host.
     time.sleep(0.1)
+    replug_right()
+
+def replug_right():
     try:
         with open(REPLUG, "w") as f:
             f.write("1\n")
     except OSError as e:
         log("right-port replug failed:", e)
+
+def right_hdmi(link):
+    # DDC through the switch (type 0), then a power cycle: the monitor drops
+    # and raises hotplug, so EDID is read with DDC in place.
+    link.send(SYNC_RIGHT_USB_OTG_STATUS, u16(0))
+    time.sleep(0.1)
+    replug_right()
+
+def hdmi_state(fd):
+    if fd is None:
+        return False
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        return os.read(fd, 8).strip() == b"1"
+    except OSError:
+        return False
+
+def right_port(link, hdmi):
+    if hdmi:
+        log("right port: HDMI, DDC switch on")
+        right_hdmi(link)
+    else:
+        right_usb(link)
 
 def reset_stm32():
     subprocess.run(["gpioset", "-t", "100ms,0", "-c", "gpiochip0", RESET_GPIO + "=1"], check=True)
@@ -280,7 +312,7 @@ def open_ctl():
     os.mkfifo(CTL, 0o600)
     return os.open(CTL, os.O_RDWR | os.O_NONBLOCK)
 
-def control(link, line):
+def control(link, line, hdmi_fd=None):
     words = line.split()
     if not words:
         return
@@ -291,12 +323,12 @@ def control(link, line):
     elif words[0] == "battery":
         link.send(INFO_BATTERY_LEVEL, battery_payload())
     elif words[0] == "usb":
-        right_usb(link)
+        right_port(link, hdmi_state(hdmi_fd))
     elif words[0] == "reset":
         reset_stm32()
         time.sleep(3)
         link.wake()
-        right_usb(link)
+        right_port(link, hdmi_state(hdmi_fd))
     elif words[0] == "raw" and len(words) >= 2:
         link.send(int(words[1], 0), bytes.fromhex("".join(words[2:])))
     else:
@@ -346,6 +378,12 @@ def main():
     reset_stm32()
     log("stm32 reset, link open on", TTY)
     ctl = open_ctl()
+    try:
+        hdmi_fd = os.open(HDMI, os.O_RDONLY)
+    except OSError as e:
+        hdmi_fd = None
+        log("no HDMI state:", e)
+    hdmi = hdmi_state(hdmi_fd)
     lid = open_input(LID)
     keys = open_input(PMIC_KEYS)
     lid_shut = None
@@ -369,7 +407,8 @@ def main():
     ctlbuf = b""
     while True:
         fds = [link.fd, ctl] + [f for f in (lid, keys) if f is not None]
-        r, _, _ = select.select(fds, [], [], 5)
+        xfds = [hdmi_fd] if hdmi_fd is not None else []
+        r, _, _ = select.select(fds, [], xfds, 5)
         if lid is not None and lid in r:
             for closed in events(lid, EV_SW, SW_LID):
                 log("lid", "closed" if closed else "opened")
@@ -397,12 +436,21 @@ def main():
                 pass
             while b"\n" in ctlbuf:
                 line, ctlbuf = ctlbuf.split(b"\n", 1)
-                control(link, line.decode("utf-8", "replace"))
+                control(link, line.decode("utf-8", "replace"), hdmi_fd)
         now = time.monotonic()
         if not woke and now - start > 3:
             link.wake()
-            right_usb(link)
+            hdmi = hdmi_state(hdmi_fd)
+            right_port(link, hdmi)
             woke = True
+        # HDMI attach/detach: sysfs_notify wakes the select; the state is
+        # checked on every pass as well, as for the lid.
+        elif woke and hdmi_fd is not None:
+            now_hdmi = hdmi_state(hdmi_fd)
+            if now_hdmi != hdmi:
+                hdmi = now_hdmi
+                log("right port: HDMI", "attached" if hdmi else "detached")
+                right_port(link, hdmi)
         if now >= next_tick:
             next_tick = now + 60
             link.send(INFO_DATETIME, time_payload())
