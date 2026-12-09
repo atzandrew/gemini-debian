@@ -38,7 +38,7 @@ while read -r f; do
     echo "$f" >> debian/patches/series
 done < "$P/series"
 
-NEW="${VER}+astro5"
+NEW="${VER}+astro6"
 {
   printf 'mesa (%s) %s-backports; urgency=medium\n\n' "$NEW" "$DEBIAN_SUITE"
   printf '  * gemini-debian panfrost patches (Astro Slide Mali-G57, Cosmo Mali-G72):\n'
