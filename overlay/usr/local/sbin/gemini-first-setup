@@ -70,6 +70,10 @@ cleanup)
         apt-get autoremove --purge -y -q
     rm -f /etc/sudoers.d/gemini-first-setup /etc/xdg/autostart/gemini-first-setup.desktop
     rm -f "$CLEANUP"
+    if getent passwd "$SETUP_USER" >/dev/null 2>&1; then
+        userdel -r "$SETUP_USER" 2>/dev/null
+        echo "gemini-first-setup: setup account $SETUP_USER removed"
+    fi
     echo "gemini-first-setup: Calamares removed" ;;
 status)
     if due; then echo "setup due (user $SETUP_USER logs in automatically)"
