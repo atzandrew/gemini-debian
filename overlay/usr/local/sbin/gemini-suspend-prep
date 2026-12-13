@@ -16,6 +16,14 @@
 #     send are gone: the driver does the full sequence.
 #   - Touch: reset + re-init after resume (driver rebind), else ghost touches
 #     after the lid was shut.
+#   - Novatek NT36672 + NT36772 TDDI units (2026-12-14): the kernel cycles this
+#     panel only with geminipda_drm nt36672_suspend=1 (command-mode stock
+#     sequence with read-back gate). Touch as the vendor nvt_ts_suspend/resume:
+#     deep sleep (50 11 @ fw address 0x01) last thing before sleep; after
+#     resume (panel already re-initialised by the kernel) bootloader reset
+#     (00 69 @ 0x62), then driver rebind. Only on such a unit: LK's lcm name
+#     says nt36672 AND the novatek-nt36xxx driver holds 4-0062 (nvt_unit);
+#     SSD2092 units are untouched by all of this.
 #   - USB port power off while asleep (~15 mA, gemini-nixos docs/spm-sleep.md
 #     "Off-SoC split"): GPIO 94 usb1-drvvbus, 72 sw7226-en, 70 fusb301a-sw-en,
 #     107 otg-drvvbus go low (the stock default; our DT hogs them high), and
@@ -39,6 +47,11 @@ log() { echo "$*"; }
 fail() { log "refusing suspend: $*"; exit 1; }
 
 l0() { busybox devmem 0x1400b02c 32; }	# OVL0 layer 0 enable
+NVT=/sys/bus/i2c/drivers/novatek-nt36xxx
+NVT_DEV=4-0062
+nvt_unit() {	# Novatek NT36672 panel (LK lcm name) with its NT36772 touch bound
+	grep -aq nt36672 /proc/device-tree/chosen/atag,videolfb 2>/dev/null && [ -e $NVT/$NVT_DEV ]
+}
 PP=/sys/module/geminipda_drm/parameters
 dpms() {	# every active session that runs a Wayland compositor
 	# (by its socket, not logind's Type: a Plasma started from greetd's
@@ -84,6 +97,9 @@ pre)
 	[ "$(cat /sys/class/power_supply/bq25890-charger-0/online 2>/dev/null)" = 0 ] || fail "on external power"
 	[ "$(cat $PP/panel_suspend 2>/dev/null)" = Y ] || fail "kernel panel power-off not active (geminipda_drm panel_suspend)"
 	[ "$(cat $PP/panel 2>/dev/null)" = on ] || fail "panel-pm state is '$(cat $PP/panel 2>/dev/null)', not on"
+	if nvt_unit; then
+		[ "$(cat $PP/nt36672_suspend 2>/dev/null)" = Y ] || fail "NT36672 panel power-off not enabled (geminipda_drm nt36672_suspend)"
+	fi
 
 	echo ff > /sys/devices/virtual/workqueue/cpumask
 	for c in 9 8; do echo 0 > /sys/devices/system/cpu/cpu$c/online 2>/dev/null; done
@@ -116,6 +132,9 @@ pre)
 		fail "display layer still on (L0 $(l0); login screen?)"
 	fi
 	usb_off
+	if nvt_unit; then
+		busybox i2ctransfer -f -a -y 4 w2@0x01 0x50 0x11 && touch $S/nvt-sleep || log "touch deep sleep failed"
+	fi
 	touch $S/active
 	BAT=/sys/class/power_supply/mt6351-battery
 	log "ready: A72s off, $conn (wifi was $(cat $S/wifi), bt $(cat $S/bt)), display off, usb $([ -e $S/usb ] && echo off || echo on); battery $(cat $BAT/capacity 2>/dev/null)% $(cat $BAT/charge_now 2>/dev/null) uAh"
@@ -128,6 +147,13 @@ post)
 	# recalibrates against the keyboard when the lid is shut -> ghost touches
 	# after opening. Rebind = the probe's reset + init (fresh baseline).
 	# (Driver has no PM ops yet; proper fix = ssd2092 resume.)
+	if [ -e $S/nvt-sleep ] || nvt_unit; then
+		rm -f $S/nvt-sleep
+		busybox i2ctransfer -f -y 4 w2@0x62 0x00 0x69 || log "touch bootloader reset failed"
+		sleep 1
+		[ -e $NVT/$NVT_DEV ] && echo $NVT_DEV > $NVT/unbind
+		echo $NVT_DEV > $NVT/bind || log "novatek touch rebind failed"
+	fi
 	if [ -e /sys/bus/i2c/drivers/ssd2092/4-0053 ]; then
 		echo 4-0053 > /sys/bus/i2c/drivers/ssd2092/unbind
 		echo 4-0053 > /sys/bus/i2c/drivers/ssd2092/bind || log "touch rebind failed"
