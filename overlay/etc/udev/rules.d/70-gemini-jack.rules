@@ -1,0 +1,4 @@
+# Headphone jack (mt6351-accdet input device "ACCDET"): give the logged-in
+# user access (uaccess, so before 73-seat-late) and start the user's
+# gemini-jack-follow.service when the module is loaded after login.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="ACCDET", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="gemini-jack-follow.service"

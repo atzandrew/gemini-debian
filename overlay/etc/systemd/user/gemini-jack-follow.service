@@ -1,0 +1,18 @@
+# Speaker/headphones follow the headphone jack (see /usr/local/bin/gemini-jack-follow).
+# Needs the mt6351-accdet kernel module; without it the service exits at once
+# and the output stays as chosen by hand. Started at login (default.target)
+# and, when the module is loaded later, by 70-gemini-jack.rules.
+[Unit]
+Description=Gemini: speaker/headphones follow the headphone jack
+After=pipewire.service pipewire-pulse.service wireplumber.service
+# Skip system users (the login screen).
+ConditionUser=!@system
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/gemini-jack-follow
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
