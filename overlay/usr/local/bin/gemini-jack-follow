@@ -1,0 +1,119 @@
+#!/bin/bash
+# gemini-jack-follow — switch the built-in sound output when the headphone jack
+# is plugged or unplugged, the way stock Android does:
+#
+#   plug    -> Headphones port. That port turns the codec's 'Speaker Switch'
+#              off, so the kernel keeps the speaker amps off: jack only.
+#   unplug  -> pause media players first (Android's "audio becoming noisy"),
+#              then back to the Speakers port.
+#
+# The plug state comes from the mt6351-accdet kernel module: input device
+# "ACCDET", switch SW_HEADPHONE_INSERT. Without that device this exits at once
+# and nothing changes (same as before jack detection existed).
+#
+# It acts once at start (follow the jack as it is now) and then only on
+# plug/unplug changes. A choice made by hand in the sound settings or with
+# `gemini-audio speaker|headphone` stays until the next plug or unplug.
+#
+# Runs as the logged-in user (systemd user unit gemini-jack-follow.service);
+# the port switch is `gemini-audio speaker|headphone`.
+#
+# Settings (environment, e.g. `systemctl --user edit gemini-jack-follow`):
+#   GEMINI_JACK_PAUSE=0       do not pause players on unplug
+#   GEMINI_JACK_SYNC_START=0  do not change the output at start, only on changes
+set -u
+
+NAME=ACCDET
+AUDIO=${GEMINI_AUDIO:-/usr/local/bin/gemini-audio}
+EVTEST=${GEMINI_EVTEST:-evtest}
+PAUSE=${GEMINI_JACK_PAUSE:-1}
+SYNC_START=${GEMINI_JACK_SYNC_START:-1}
+
+log() { echo "gemini-jack-follow: $*"; }
+
+# /dev/input/eventN of the ACCDET input device, if the module is loaded.
+find_dev() {
+    local e
+    for e in /sys/class/input/event*; do
+        [ "$(cat "$e/device/name" 2>/dev/null)" = "$NAME" ] || continue
+        echo "/dev/input/${e##*/}"
+        return 0
+    done
+    return 1
+}
+
+# Current switch state from the kernel: 1 plugged, 0 unplugged.
+query() {
+    "$EVTEST" --query "$1" EV_SW SW_HEADPHONE_INSERT >/dev/null 2>&1
+    case $? in 10) echo 1 ;; 0) echo 0 ;; *) echo "" ;; esac
+}
+
+# MPRIS players on the session bus (running ones only: PID column not "-").
+pause_players() {
+    [ "$PAUSE" = 1 ] || return 0
+    local n
+    for n in $(busctl --user list --no-legend --no-pager 2>/dev/null |
+               awk '$1 ~ /^org\.mpris\.MediaPlayer2\./ && $2 != "-" { print $1 }'); do
+        busctl --user call "$n" /org/mpris/MediaPlayer2 \
+            org.mpris.MediaPlayer2.Player Pause >/dev/null 2>&1 && log "paused $n"
+    done
+}
+
+# Select the output for plug state $1. PipeWire can still be starting right
+# after login, so retry for a few seconds.
+select_output() {
+    local want=speaker i
+    [ "$1" = 1 ] && want=headphone
+    for i in $(seq 20); do
+        if "$AUDIO" "$want" >/dev/null 2>&1; then
+            log "jack $([ "$1" = 1 ] && echo plugged || echo unplugged) -> $want"
+            return 0
+        fi
+        sleep 0.5
+    done
+    log "could not select $want (is PipeWire running in this session?)"
+    return 1
+}
+
+# A plug state change to $1.
+changed() {
+    if [ "$1" = 0 ]; then
+        pause_players
+        sleep 0.3          # let players stop before the speakers come on
+    fi
+    select_output "$1"
+}
+
+dev=$(find_dev) || { log "no $NAME input device (mt6351-accdet not loaded): nothing to do"; exit 0; }
+log "following $dev"
+
+state=""
+started=0
+# evtest opens the device, prints its capabilities with the current switch
+# state ("Event code 2 (SW_HEADPHONE_INSERT) state 1"), then every event.
+# Events that happen in between are queued on the open device, so none is lost.
+# Not a tty: evtest writes unbuffered.
+while IFS= read -r line; do
+    case "$line" in
+        *"(SW_HEADPHONE_INSERT) state "*)
+            state=${line##* state } ;;
+        "Testing ..."*)
+            [ -n "$state" ] || state=$(query "$dev")    # evtest without states
+            [ -n "$state" ] || { log "cannot read the jack state"; exit 1; }
+            started=1
+            log "jack is $([ "$state" = 1 ] && echo plugged || echo unplugged) at start"
+            [ "$SYNC_START" = 1 ] && select_output "$state" ;;
+        *" SYN_DROPPED "*)
+            # The kernel dropped events: read the state again.
+            v=$(query "$dev")
+            if [ -n "$v" ] && [ "$v" != "$state" ]; then state=$v; changed "$v"; fi ;;
+        *"(SW_HEADPHONE_INSERT), value "*)
+            v=${line##*value }
+            if [ "$v" != "$state" ]; then state=$v; changed "$v"; fi ;;
+    esac
+done < <(exec "$EVTEST" "$dev" 2>&1)
+
+# evtest ends when the device goes away (rmmod) or could not be opened.
+[ "$started" = 1 ] || { log "could not open $dev"; exit 1; }
+log "$dev is gone"
+exit 0

@@ -147,5 +147,6 @@ Undo: `sudo dd if=/dev/zero of=/dev/mmcblk0p2 bs=32 count=1 conv=fsync`.
   and keeps its charge.
 - **Charging while off** shows a battery screen; hold Esc/On to start Debian.
 - **Speaker/headphones:** Speakers or Headphones in the sound settings, or `gemini-audio headphone|speaker|toggle` (no sudo)
-  (no automatic headphone detection yet).
+  (automatic only with the mt6351-accdet jack module: `gemini-jack-follow` switches to
+  Headphones on plug and back to Speakers on unplug).
 - Known limitations are listed in the [README](../README.md#known-limitations).
